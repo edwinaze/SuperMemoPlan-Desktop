@@ -148,6 +148,13 @@ paths:
       responses:
         '200': { description: Updated plan and execution, content: { application/json: { schema: { $ref: '#/components/schemas/ExecutionResult' } } } }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/execution/end-day:
+    post:
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/EndDayRequest' } } } }
+      responses:
+        '200': { description: Updated plan, review and execution, content: { application/json: { schema: { $ref: '#/components/schemas/ExecutionResult' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /v1/changes:
     get:
       parameters:
@@ -225,6 +232,7 @@ components:
         activities: { type: array, maxItems: 5000, items: { $ref: '#/components/schemas/Activity' } }
         archived: { type: boolean }
         terminated: { type: boolean }
+        dayReview: { oneOf: [{ $ref: '#/components/schemas/DayReview' }, { type: 'null' }] }
     ServerPlan:
       allOf:
         - { $ref: '#/components/schemas/SyncedPlan' }
@@ -304,12 +312,47 @@ components:
           properties:
             sessionId: { type: string }
             executionVersion: { type: integer, minimum: 0 }
+    EndDayRequest:
+      allOf:
+        - { $ref: '#/components/schemas/WriteBase' }
+        - type: object
+          required: [sessionId, executionVersion, endedAt, review]
+          properties:
+            sessionId: { type: string }
+            executionVersion: { type: integer, minimum: 0 }
+            endedAt: { type: string, format: date-time }
+            review: { $ref: '#/components/schemas/DayReview' }
     ExecutionResult:
       type: object
       required: [plan, execution]
       properties:
         plan: { $ref: '#/components/schemas/ServerPlan' }
         execution: { $ref: '#/components/schemas/ExecutionView' }
+    DayReviewRow:
+      type: object
+      additionalProperties: false
+      required: [activityId, title, plannedMinutes, actualMinutes, deltaMinutes, startSeconds, include, note]
+      properties:
+        activityId: { type: string, minLength: 1, maxLength: 128 }
+        title: { type: string, maxLength: 1000 }
+        plannedMinutes: { type: number, minimum: 0, maximum: 1440 }
+        actualMinutes: { type: number, minimum: 0, maximum: 1440 }
+        deltaMinutes: { type: number, minimum: -1440, maximum: 1440 }
+        startSeconds: { type: number, minimum: 0, maximum: 172800 }
+        include: { type: boolean }
+        note: { type: string, maxLength: 5000 }
+    DayReview:
+      type: object
+      additionalProperties: false
+      required: [planDate, timezone, endedAt, rows, summary, updatedAt]
+      properties:
+        planDate: { type: string, format: date }
+        timezone: { type: string, minLength: 1, maxLength: 100 }
+        endedAt: { type: string, format: date-time }
+        sessionId: { type: string, maxLength: 128 }
+        rows: { type: array, maxItems: 5000, items: { $ref: '#/components/schemas/DayReviewRow' } }
+        summary: { type: string, maxLength: 10000 }
+        updatedAt: { type: string, format: date-time }
     HistoryEntry:
       type: object
       required: [id, version, savedAt]

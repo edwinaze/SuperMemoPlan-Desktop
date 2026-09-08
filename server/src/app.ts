@@ -5,7 +5,7 @@ import argon2 from "argon2";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { Store, type Actor } from "./db.js";
-import { commitSchema, executionSchema, terminateSchema, leaseRequestSchema } from "../../src/domain/syncModel.js";
+import { commitSchema, endDaySchema, executionSchema, terminateSchema, leaseRequestSchema } from "../../src/domain/syncModel.js";
 
 export async function createApp(store: Store, secret: string, logger: FastifyServerOptions["logger"] = false) {
   if (secret.length < 32) throw new Error("JWT_SECRET_TOO_SHORT");
@@ -15,7 +15,7 @@ export async function createApp(store: Store, secret: string, logger: FastifySer
   await app.register(websocket, { options: { maxPayload: 4096 } });
   const actor = (req: FastifyRequest) => req.user as Actor;
   const authenticate = async (req: FastifyRequest) => { try { await req.jwtVerify(); const a = actor(req); if (!store.device(a.sub, a.deviceId)) throw Error(); } catch { throw new Error("UNAUTHORIZED"); } };
-  const codeMap: Record<string, number> = { UNAUTHORIZED: 401, NOT_FOUND: 404, LEASE_HELD: 409, LEASE_EXPIRED: 409, VERSION_CONFLICT: 409, EXECUTION_VERSION_CONFLICT: 409, EXECUTION_ALREADY_RUNNING: 409, REQUEST_ID_REUSED: 409, SCHEDULE_CONFLICT: 409, ACTIVITY_NOT_FOUND: 422, INVALID_DATE: 422, INVALID_TIMEZONE: 422, NONEXISTENT_LOCAL_TIME: 422 };
+  const codeMap: Record<string, number> = { UNAUTHORIZED: 401, NOT_FOUND: 404, LEASE_HELD: 409, LEASE_EXPIRED: 409, VERSION_CONFLICT: 409, EXECUTION_VERSION_CONFLICT: 409, EXECUTION_ALREADY_RUNNING: 409, REQUEST_ID_REUSED: 409, SCHEDULE_CONFLICT: 409, ACTIVITY_NOT_FOUND: 422, INVALID_DATE: 422, INVALID_TIMEZONE: 422, NONEXISTENT_LOCAL_TIME: 422, INVALID_REVIEW: 422, INVALID_END_TIME: 422 };
   app.setErrorHandler((error, request, reply) => {
     const code = error instanceof z.ZodError ? "INVALID_REQUEST" : error instanceof Error && codeMap[error.message] ? error.message : "REQUEST_FAILED";
     app.log.warn({ operation: request.routeOptions.url, deviceId: (request.user as Actor | undefined)?.deviceId, code }, "request failed");
@@ -73,6 +73,7 @@ export async function createApp(store: Store, secret: string, logger: FastifySer
   app.get("/v1/execution", { preHandler: authenticate }, req => store.execution(actor(req).sub));
   app.post("/v1/execution/start", { preHandler: authenticate }, req => store.start(actor(req), executionSchema.parse(req.body)));
   app.post("/v1/execution/terminate", { preHandler: authenticate }, req => store.terminate(actor(req), terminateSchema.parse(req.body)));
+  app.post("/v1/execution/end-day", { preHandler: authenticate }, req => store.endDay(actor(req), endDaySchema.parse(req.body)));
   app.get("/v1/changes", { preHandler: authenticate }, req => { const query = z.object({ after: z.coerce.number().int().nonnegative().default(0) }).parse(req.query); return store.changes(actor(req).sub, query.after); });
   app.get("/v1/events", { websocket: true }, socket => {
     let identity: Actor | undefined; let expires = 0; let cursor = 0;

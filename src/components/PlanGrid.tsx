@@ -223,6 +223,7 @@ export function PlanGrid({ rows, selectedId, currentRowId, onSelect, onUpdate, o
                 readOnly={readOnly}
                 onChange={(event) => onUpdate(row.id, { lengthMinutes: parseLengthInput(event.target.value) })}
                 onKeyDown={(event) => {
+                  if (readOnly) return;
                   if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
                   event.preventDefault();
                   const newId = onInsertAfter(row.id);

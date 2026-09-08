@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { exportScheduleMarkdown, parseSuperMemoPlan, serializeSuperMemoPlan } from "./supermemoPlan";
 import { computeSchedule } from "../domain/schedule";
 import { createDailyCopy, updateActivity } from "../domain/operations";
+import type { DayReview } from "../domain/types";
 
 const SOH = "\u0001";
 
@@ -32,6 +33,19 @@ describe("SuperMemo Plan legacy format", () => {
     const plan = parseSuperMemoPlan("[Length]\nHours=2\n[Schedule]\nActivity1=60 08:00 Task");
     const reloaded = parseSuperMemoPlan(serializeSuperMemoPlan({ ...plan, terminated: true, archived: true }));
     expect(reloaded).toMatchObject({ terminated: true, archived: true });
+  });
+
+  it("round-trips day review metadata including special characters", () => {
+    const plan = parseSuperMemoPlan("[Length]\nHours=1\n[Schedule]\nActivity1=30 08:00 Task");
+    const review: DayReview = {
+      planDate: "2026-09-08", timezone: "Asia/Shanghai", endedAt: "2026-09-08T10:00:00.000Z",
+      rows: [{ activityId: plan.activities[0].id, title: "Task <one> & |", plannedMinutes: 30, actualMinutes: 20,
+        deltaMinutes: -10, startSeconds: 28800, include: true, note: "Reason: <busy> & |" }],
+      summary: "总结 <and> & pipes |", updatedAt: "2026-09-08T10:00:01.000Z",
+    };
+    const reloaded = parseSuperMemoPlan(serializeSuperMemoPlan({ ...plan, terminated: true, dayReview: review }));
+    expect(reloaded.dayReview).toEqual(review);
+    expect(serializeSuperMemoPlan(reloaded)).toContain("DayReview=");
   });
 
   it("parses and serializes a canonical schedule", () => {

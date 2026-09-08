@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { beginExecution, executionView, terminateExecution } from "../../src/domain/execution.js";
-import { commitSchema, executionSchema, terminateSchema, leaseRequestSchema, type ServerPlan, type SyncedPlan, type ExecutionSession, type WriterLease } from "../../src/domain/syncModel.js";
+import { commitSchema, endDaySchema, executionSchema, terminateSchema, leaseRequestSchema, type ServerPlan, type SyncedPlan, type ExecutionSession, type WriterLease } from "../../src/domain/syncModel.js";
 import type { z } from "zod";
 
 export type Actor = { sub: string; deviceId: string };
@@ -119,6 +119,21 @@ export class Store {
     if (!current || current.id !== input.sessionId || current.version !== input.executionVersion) throw new Error("EXECUTION_VERSION_CONFLICT");
     const plan = this.plan(actor.sub, current.planId)!; const saved = this.savePlan(actor.sub, terminateExecution(plan, current, this.clock()), input.baseVersion);
     this.saveSession(actor.sub, { ...current, status: "terminated", version: current.version + 1 }); return { plan: saved, execution: this.execution(actor.sub) };
+  }); }
+  endDay(actor: Actor, input: z.infer<typeof endDaySchema>) { return this.write(actor, "execution.end-day", input, () => {
+    this.assertLease(actor, input.leaseEpoch);
+    const current = this.execution(actor.sub).session;
+    if (!current || current.id !== input.sessionId || current.version !== input.executionVersion) throw new Error("EXECUTION_VERSION_CONFLICT");
+    if (input.review.sessionId && input.review.sessionId !== current.id) throw new Error("INVALID_REVIEW");
+    if (input.review.planDate !== current.planDate || input.review.timezone !== current.timezone || input.review.endedAt !== input.endedAt) throw new Error("INVALID_REVIEW");
+    const endedAt = Date.parse(input.endedAt);
+    const startedAt = Date.parse(current.startedAt);
+    if (!Number.isFinite(endedAt) || !Number.isFinite(startedAt) || endedAt < startedAt || endedAt > this.clock() + 5_000) throw new Error("INVALID_END_TIME");
+    const plan = this.plan(actor.sub, current.planId);
+    if (!plan) throw new Error("NOT_FOUND");
+    const saved = this.savePlan(actor.sub, { ...terminateExecution(plan, current, endedAt), dayReview: input.review }, input.baseVersion);
+    this.saveSession(actor.sub, { ...current, status: "terminated", version: current.version + 1 });
+    return { plan: saved, execution: this.execution(actor.sub) };
   }); }
   cursor(userId: string) { return Number(this.db.prepare("SELECT COALESCE(MAX(cursor),0) AS cursor FROM changes WHERE user_id=?").get(userId)!.cursor); }
   changes(userId: string, after: number) { const oldest = Number(this.db.prepare("SELECT COALESCE(MIN(cursor),0) AS cursor FROM changes WHERE user_id=?").get(userId)!.cursor); const latest = this.cursor(userId);

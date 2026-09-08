@@ -6,6 +6,7 @@ import { Toolbar } from "./components/Toolbar";
 import { PlanMenu } from "./components/PlanMenu";
 import { PlanGrid } from "./components/PlanGrid";
 import { AlarmDialog } from "./components/AlarmDialog";
+import { DayReviewDialog } from "./components/DayReviewDialog";
 import { VersionHistoryDialog } from "./components/VersionHistoryDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { emptyHistory, recordEdit, stepHistory, type EditHistory } from "./domain/history";
@@ -13,7 +14,8 @@ import { alarmDate, buildAlarmEvents, decodeAlarmSettings, defaultAlarmSettings,
 import { acknowledgeAlarm, configureAlarm, listenForAlarms } from "./platform/alarms";
 import { SyncClient, planFromServer, type ServerPlan, type SyncStatus } from "./platform/sync";
 import { sharedPlan, syncFingerprint, type ExecutionView } from "./domain/syncModel";
-import { executionView } from "./domain/execution";
+import { executionView, terminateExecution } from "./domain/execution";
+import { buildDayReview } from "./domain/dayReview";
 import { acknowledgePlanEdit, pendingPlanEdits, preparePlanEdit, preservePlanConflict,
   queuePlanEdit, resetPlanEditLease } from "./platform/syncStore";
 import {
@@ -36,12 +38,13 @@ import {
   moveActivity,
   resetPlan,
   splitActivity,
-  terminatePlan,
+  terminatePlanAt,
   updateActivity,
 } from "./domain/operations";
 import { analyzeDelays, computeSchedule, findCurrentRowId, groupTotals } from "./domain/schedule";
 import { createId, formatPlanDate } from "./domain/time";
-import type { ModalKind, PlanDocument } from "./domain/types";
+import type { DayReview, ModalKind, PlanDocument } from "./domain/types";
+import { exportDayReviewHtml, exportDayReviewMarkdown } from "./legacy/dayReviewExport";
 import { exportScheduleHtml, exportScheduleMarkdown, parseSuperMemoPlan, serializeSuperMemoPlan } from "./legacy/supermemoPlan";
 import { copyCompactScreenshot } from "./platform/compactScreenshot";
 import { isTauriRuntime, openNativeTextFiles, readPlanFile, samePath, saveDefaultPlanText, saveText, writeExistingText, type OpenedTextFile } from "./platform/files";
@@ -97,6 +100,14 @@ function commitActiveEditor() {
   });
 }
 
+interface DayReviewState {
+  planId: string;
+  endedPlan: PlanDocument;
+  review: DayReview;
+  existing?: boolean;
+  remote?: { sessionId?: string; executionVersion?: number; baseVersion: number; editOnly?: boolean };
+}
+
 export default function App() {
   const initialPreferences = useMemo(loadPreferences, []);
   const recovery = useMemo(loadWorkspace, []);
@@ -136,6 +147,7 @@ export default function App() {
   const [remoteExecution, setRemoteExecution] = useState<ExecutionView>();
   const [serverClockOffset, setServerClockOffset] = useState(0);
   const [pendingRemoteStart, setPendingRemoteStart] = useState<Record<string, unknown>>();
+  const [dayReviewState, setDayReviewState] = useState<DayReviewState>();
   const [message, setMessage] = useState(recovery.error ?? (recovery.workspace ? "Previous workspace restored" : "Ready"));
   const [showStatusBar] = useState(initialPreferences.showStatusBar);
   const [nowSeconds, setNowSeconds] = useState(() => {
@@ -147,6 +159,8 @@ export default function App() {
   const activePlan = plans.find((plan) => plan.id === activeId) ?? plans[0];
   const activeReadOnly = Boolean(activePlan?.syncVersion !== undefined
     && (syncStatus === "readonly" || syncStatus === "conflict"));
+  const activeFrozen = Boolean(activePlan?.terminated);
+  const canEditActive = !activeReadOnly && !activeFrozen;
   const activeHistory = histories[activeId] ?? emptyHistory;
   const alarmPlan = plans.find((plan) => plan.id === alarmSettings.planId);
   const alarmEvents = useMemo(() => buildAlarmEvents(alarmPlan, alarmSettings), [alarmPlan, alarmSettings]);
@@ -256,6 +270,10 @@ export default function App() {
   const replaceActive = useCallback((next: PlanDocument | ((current: PlanDocument) => PlanDocument), undoable = true) => {
     const current = activePlanRef.current;
     if (!current) return;
+    if (current.terminated) {
+      setMessage("This plan has ended. Edit the day review to record changes.");
+      return;
+    }
     if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
       setMessage("This synced workspace is read-only. Take over editing to make changes.");
       return;
@@ -272,6 +290,10 @@ export default function App() {
     editGroup.current = undefined;
     const current = activePlanRef.current;
     if (!current) return;
+    if (current.terminated) {
+      setMessage("This plan has ended. Its activity history cannot be undone here.");
+      return;
+    }
     if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
       setMessage("This synced workspace is read-only. Take over editing to undo or redo.");
       return;
@@ -472,6 +494,10 @@ export default function App() {
   const restoreVersion = (text: string) => {
     const current = activePlanRef.current;
     if (!current) return;
+    if (current.terminated) {
+      setMessage("This plan has ended. Its activity history cannot be restored here; edit the day review instead.");
+      return;
+    }
     if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
       setMessage("This synced workspace is read-only. Take over editing before restoring a version.");
       return;
@@ -759,6 +785,10 @@ export default function App() {
 
   const beginSelected = useCallback(() => {
     if (!selectedId || !activePlan) return;
+    if (activePlan.terminated) {
+      setMessage("This plan has ended. Edit the day review before starting a new day.");
+      return;
+    }
     const client = syncClientRef.current;
     if (client?.lease && activePlan.syncVersion !== undefined) {
       void (async () => {
@@ -785,28 +815,137 @@ export default function App() {
     replaceActive((plan) => beginActivity(plan, selectedId));
   }, [activePlan, flushPendingSync, replaceActive, runRemoteStart, selectedId]);
 
-  const terminateCurrent = useCallback(() => {
+  const localDateAndTimezone = useCallback((at: Date) => {
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(at).map(part => [part.type, part.value]));
+    return { planDate: `${parts.year}-${parts.month}-${parts.day}`, timezone };
+  }, []);
+
+  const openDayReview = useCallback(() => {
+    commitActiveEditor();
+    const plan = activePlanRef.current;
+    if (!plan || plan.archived) return;
     const client = syncClientRef.current;
-    if (client?.lease && remoteExecution?.session) {
-      void (async () => {
-        const localPlan = plansRef.current.find(item => item.id === remoteExecution.session!.planId);
-        if (localPlan && syncFingerprint(localPlan) !== localPlan.syncConfirmed) await queuePlanEdit(client.scope, localPlan);
-        if (!await flushPendingSync(client)) throw new Error("The latest plan changes are not confirmed by the server.");
-        const session = (await client.execution()).session;
-        if (!session) throw new Error("NO_EXECUTION");
-        const plan = plansRef.current.find(item => item.id === session.planId);
-        if (!plan?.syncVersion) throw new Error("PLAN_NOT_AVAILABLE");
-        const result = await client.terminate({ sessionId: session.id, executionVersion: session.version,
-          baseVersion: plan.syncVersion });
-        mergeRemotePlans([planFromServer(result.plan, client.scope)]);
-        setRemoteExecution(result.execution);
-        setServerClockOffset(Date.parse(result.execution.serverTime) - Date.now());
-        setModal(null);
-      })().catch((error) => setMessage(`Remote termination failed: ${String(error)}`));
+
+    // A saved review is opened directly so that explanations remain editable
+    // after the activity table has been frozen.
+    if (plan.terminated && plan.dayReview) {
+      setDayReviewState({
+        planId: plan.id,
+        endedPlan: plan,
+        review: plan.dayReview,
+        existing: true,
+        remote: client?.lease && plan.syncVersion !== undefined
+          ? { baseVersion: plan.syncVersion, editOnly: true }
+          : undefined,
+      });
+      setModal("day-review");
       return;
     }
-    replaceActive((plan) => terminatePlan(plan));
-  }, [flushPendingSync, mergeRemotePlans, remoteExecution?.session, replaceActive]);
+
+    if (client?.lease && plan.syncVersion !== undefined) {
+      void (async () => {
+        if (syncFingerprint(plan) !== plan.syncConfirmed) await queuePlanEdit(client.scope, plan);
+        if (!await flushPendingSync(client)) throw new Error("The latest plan changes are not confirmed by the server.");
+        const currentPlan = plansRef.current.find(item => item.id === plan.id);
+        if (currentPlan?.syncVersion === undefined) throw new Error("PLAN_NOT_AVAILABLE");
+        const execution = await client.execution();
+        setRemoteExecution(execution);
+        setServerClockOffset(Date.parse(execution.serverTime) - Date.now());
+        const session = execution.session;
+        if (!session || session.planId !== currentPlan.id) throw new Error("NO_EXECUTION");
+        const endedAt = Date.parse(execution.serverTime);
+        if (!Number.isFinite(endedAt)) throw new Error("INVALID_END_TIME");
+        const endedPlan = {
+          ...currentPlan,
+          ...terminateExecution(sharedPlan(currentPlan), session, endedAt),
+        };
+        const review = buildDayReview(currentPlan, endedPlan, {
+          planDate: session.planDate, timezone: session.timezone,
+          endedAt: execution.serverTime, sessionId: session.id,
+        }, currentPlan.dayReview);
+        setDayReviewState({ planId: currentPlan.id, endedPlan, review,
+          remote: { sessionId: session.id, executionVersion: session.version, baseVersion: currentPlan.syncVersion } });
+        setModal("day-review");
+      })().catch(error => setMessage(`Could not open day review: ${error instanceof Error ? error.message : String(error)}`));
+      return;
+    }
+
+    try {
+      const endedAt = new Date();
+      const endedPlan = terminatePlanAt(plan, endedAt);
+      const context = localDateAndTimezone(endedAt);
+      const review = buildDayReview(plan, endedPlan, { ...context, endedAt: endedAt.toISOString() }, plan.dayReview);
+      setDayReviewState({ planId: plan.id, endedPlan, review });
+      setModal("day-review");
+    } catch (error) {
+      setMessage(`Could not open day review: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [flushPendingSync, localDateAndTimezone]);
+
+  const submitDayReview = useCallback(async (review: DayReview) => {
+    const state = dayReviewState;
+    if (!state) return;
+    try {
+      const client = syncClientRef.current;
+      let finalized = { ...state.endedPlan, terminated: true, dayReview: review };
+
+      // End the server execution first. The response is retained in local state
+      // before the text file is written, making a failed disk write retryable.
+      if (state.remote && !state.remote.editOnly) {
+        if (!client?.lease || !state.remote.sessionId || state.remote.executionVersion === undefined) {
+          throw new Error("LEASE_EXPIRED");
+        }
+        const result = await client.endDay({
+          sessionId: state.remote.sessionId,
+          executionVersion: state.remote.executionVersion,
+          baseVersion: state.remote.baseVersion,
+          endedAt: review.endedAt,
+          review,
+        });
+        const localBinding = plansRef.current.find(item => item.id === state.planId);
+        const confirmed = planFromServer(result.plan, client.scope);
+        finalized = { ...confirmed, sourcePath: localBinding?.sourcePath, sourceName: localBinding?.sourceName,
+          sourceRevision: localBinding?.sourceRevision, dayReview: review, terminated: true };
+        mergeRemotePlans([confirmed]);
+        setRemoteExecution(result.execution);
+        setServerClockOffset(Date.parse(result.execution.serverTime) - Date.now());
+        setDayReviewState({ planId: finalized.id, endedPlan: finalized, review, existing: state.existing });
+      } else if (state.remote?.editOnly) {
+        if (!client?.lease) throw new Error("LEASE_EXPIRED");
+        const current = plansRef.current.find(item => item.id === state.planId);
+        if (current?.syncVersion === undefined) throw new Error("PLAN_NOT_AVAILABLE");
+        const saved = await client.commit(finalized, state.remote.baseVersion);
+        finalized = { ...planFromServer(saved, client.scope), sourcePath: current.sourcePath,
+          sourceName: current.sourceName, sourceRevision: current.sourceRevision, dayReview: review, terminated: true };
+        mergeRemotePlans([finalized]);
+        setDayReviewState({ planId: finalized.id, endedPlan: finalized, review, existing: true });
+      }
+
+      const savedPlan = await saveDocument(finalized);
+      if (!savedPlan) {
+        // Keep the dialog open so a failed local write can be retried without
+        // losing the review snapshot or ending the execution again.
+        setDayReviewState({ planId: finalized.id, endedPlan: finalized, review, existing: state.existing });
+        setMessage(state.remote
+          ? "The server saved the review, but the local .txt could not be written. Retry saving."
+          : "The review was not written to the local .txt. Retry saving.");
+        return;
+      }
+      const persisted = { ...finalized, sourcePath: savedPlan.sourcePath, sourceName: savedPlan.sourceName, sourceRevision: savedPlan.sourceRevision };
+      setPlans(items => items.map(item => item.id === persisted.id ? persisted : item));
+      activePlanRef.current = persisted;
+      storeHistory(persisted.id, emptyHistory);
+      markSaved(persisted);
+      setDayReviewState(undefined);
+      setModal(null);
+      setMessage(`Day review saved for ${persisted.name}`);
+    } catch (error) {
+      setMessage(`Day review save failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [dayReviewState, markSaved, mergeRemotePlans, saveDocument, setPlans, storeHistory]);
 
   const openPlans = useCallback(async () => {
     try {
@@ -839,6 +978,26 @@ export default function App() {
       const name = `${plan.name}.md`;
       if (await saveText(name, exportScheduleMarkdown(computeSchedule(plan).rows), "md")) setMessage(`Exported ${name}`);
     } catch (error) { setMessage(`Export failed: ${String(error)}`); }
+  }, []);
+
+  const exportAnalysisHtml = useCallback(async () => {
+    commitActiveEditor();
+    const plan = activePlanRef.current;
+    if (!plan?.dayReview) return;
+    try {
+      const name = `${plan.name} - analysis.htm`;
+      if (await saveText(name, exportDayReviewHtml(plan, plan.dayReview), "htm")) setMessage(`Exported ${name}`);
+    } catch (error) { setMessage(`Analysis export failed: ${String(error)}`); }
+  }, []);
+
+  const exportAnalysisMarkdown = useCallback(async () => {
+    commitActiveEditor();
+    const plan = activePlanRef.current;
+    if (!plan?.dayReview) return;
+    try {
+      const name = `${plan.name} - analysis.md`;
+      if (await saveText(name, exportDayReviewMarkdown(plan, plan.dayReview), "md")) setMessage(`Exported ${name}`);
+    } catch (error) { setMessage(`Analysis export failed: ${String(error)}`); }
   }, []);
 
   const exportImage = useCallback(async () => {
@@ -901,6 +1060,11 @@ export default function App() {
 
   const desiredMinutes = activePlan.activities.reduce((sum, activity) => sum + activity.lengthMinutes, 0);
   const allocatedMinutes = Math.round(schedule.rows.reduce((sum, row) => sum + row.actLenSeconds, 0) / 60);
+  const canEndDay = activePlan.archived ? false
+    : activePlan.terminated ? !activeReadOnly
+      : activePlan.syncVersion !== undefined
+        ? Boolean(syncLeaseHeld && remoteExecution?.session?.planId === activePlan.id)
+        : canEditActive;
 
   return (
     <main className="app-shell" onFocusCapture={(event) => {
@@ -936,7 +1100,7 @@ export default function App() {
               className="plan-name-input"
               aria-label="Plan name"
               value={activePlan.name}
-              readOnly={activeReadOnly}
+              readOnly={!canEditActive}
               title="Click to rename"
               onFocus={(event) => event.currentTarget.select()}
               onChange={(event) => replaceActive({ ...activePlan, name: event.target.value })}
@@ -992,7 +1156,7 @@ export default function App() {
             max="48"
             step="0.25"
             value={activePlan.hours}
-            disabled={activeReadOnly}
+            disabled={!canEditActive}
             onChange={(event) => replaceActive({ ...activePlan, hours: Math.max(0, Number(event.target.value) || 0) })}
           />
           <span className="hours-label">hours</span>
@@ -1009,17 +1173,17 @@ export default function App() {
             onExport={() => void exportHtml()}
             onDelays={() => setModal("delays")}
             onEdit={focusSelectedActivity}
-            onTotals={() => setModal("totals")}
-            onAdjust={() => replaceActive((plan) => adjustPlan(plan, schedule.rows))}
-            onSplit={() => setModal("split")}
-            onFix={() => selectedRow && replaceActive((plan) => fixActivity(plan, selectedRow))}
-            canAct={Boolean(selected) && !activeReadOnly}
-            menuOpen={menuOpen}
+              onTotals={() => setModal("totals")}
+              onAdjust={() => replaceActive((plan) => adjustPlan(plan, schedule.rows))}
+              onSplit={() => setModal("split")}
+              onFix={() => selectedRow && replaceActive((plan) => fixActivity(plan, selectedRow))}
+            canAct={Boolean(selected) && canEditActive}
+              menuOpen={menuOpen}
           />
-          <button type="button" className="undo-button" title="Undo" disabled={activeReadOnly || !activeHistory.past.length} onClick={undo}>
+          <button type="button" className="undo-button" title="Undo" disabled={!canEditActive || !activeHistory.past.length} onClick={undo}>
             <Undo2 size={14} aria-hidden="true" />
           </button>
-          <button type="button" className="undo-button extra-tool" title="Redo" disabled={activeReadOnly || !activeHistory.future.length} onClick={redo}>
+          <button type="button" className="undo-button extra-tool" title="Redo" disabled={!canEditActive || !activeHistory.future.length} onClick={redo}>
             <Redo2 size={14} aria-hidden="true" />
           </button>
           <button type="button" className={`undo-button extra-tool${syncStatus === "online" ? " is-active" : ""}`} title={`Sync server (${syncStatus})`} onClick={() => setModal("sync")}>
@@ -1040,16 +1204,21 @@ export default function App() {
               onOpen={() => void openPlans()}
               onSaveAs={() => void savePlan(true)}
               onExportMarkdown={() => void exportMarkdown()}
+              onExportAnalysisHtml={() => void exportAnalysisHtml()}
+              onExportAnalysisMarkdown={() => void exportAnalysisMarkdown()}
               onExportImage={() => void exportImage()}
               onInsert={() => replaceActive((plan) => addActivity(plan, selectedId ?? undefined))}
               onDelete={() => selectedId && replaceActive((plan) => deleteActivity(plan, selectedId))}
               onMerge={() => selectedId && replaceActive((plan) => mergeActivity(plan, selectedId))}
-              onTerminate={() => setModal("terminate")}
+              onEndDay={() => void openDayReview()}
               onArchive={() => void archivePlan()}
               onReset={() => replaceActive((plan) => resetPlan(plan, schedule.rows))}
               onHistory={() => { commitActiveEditor(); setModal("history"); }}
               canHistory={Boolean(activePlan.sourcePath) && isTauriRuntime()}
-              canAct={Boolean(selected) && !activeReadOnly}
+              canExportAnalysis={Boolean(activePlan.dayReview)}
+              canEndDay={canEndDay}
+              endDayLabel={activePlan.terminated && activePlan.dayReview ? "Edit day review" : "End day review"}
+              canAct={Boolean(selected) && canEditActive}
             />
           ) : null}
         </div>
@@ -1063,7 +1232,7 @@ export default function App() {
         onUpdate={(id, patch) => replaceActive((plan) => updateActivity(plan, id, patch))}
         onMove={(sourceId, targetId) => replaceActive((plan) => moveActivity(plan, sourceId, targetId))}
         onInsertAfter={insertAfterSelected}
-        readOnly={activeReadOnly}
+        readOnly={activeReadOnly || activeFrozen}
       />
 
       {alarmNotice ? <aside className="alarm-notice" role="status">
@@ -1136,7 +1305,13 @@ export default function App() {
       {modal === "split" && selected ? <SplitDialog activity={selected} onClose={() => setModal(null)} onSplit={(minutes) => replaceActive((plan) => splitActivity(plan, selected.id, minutes))} /> : null}
       {modal === "delays" ? <DelayDialog {...delays} onClose={() => setModal(null)} /> : null}
       {modal === "totals" ? <TotalsDialog groups={totals} onClose={() => setModal(null)} /> : null}
-      {modal === "terminate" ? <ConfirmDialog title="Terminate plan" message="Set the plan length to the elapsed time from its first fixed start until now?" confirmLabel="Terminate" onClose={() => setModal(null)} onConfirm={terminateCurrent} /> : null}
+      {modal === "day-review" && dayReviewState ? <DayReviewDialog
+        plan={dayReviewState.endedPlan}
+        existing={dayReviewState.existing}
+        review={dayReviewState.review}
+        onClose={() => { setDayReviewState(undefined); setModal(null); }}
+        onSubmit={submitDayReview}
+      /> : null}
       {pendingRemoteStart ? <ConfirmDialog title="End current execution?"
         message="Another plan is currently running. End it and start the selected task in this plan?"
         confirmLabel="End and start"

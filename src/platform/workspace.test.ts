@@ -38,4 +38,19 @@ describe("workspace recovery", () => {
     expect(localStorage.getItem(`${KEY}-unreadable`)).toBe("broken json");
     expect(loadWorkspace().workspace).toEqual(workspace);
   });
+
+  it("recovers a valid day review and includes it in the sync fingerprint", () => {
+    const workspace = fixture();
+    workspace.plans[0].terminated = true;
+    workspace.plans[0].dayReview = {
+      planDate: "2026-09-08", timezone: "UTC", endedAt: "2026-09-08T09:00:00.000Z",
+      rows: [{ activityId: workspace.plans[0].activities[0].id, title: "Task", plannedMinutes: 60,
+        actualMinutes: 45, deltaMinutes: -15, startSeconds: 28800, include: true, note: "Shortened" }],
+      summary: "Done", updatedAt: "2026-09-08T09:01:00.000Z",
+    };
+    saveWorkspace(workspace);
+    const loaded = loadWorkspace().workspace!;
+    expect(loaded.plans[0].dayReview?.summary).toBe("Done");
+    expect(planFingerprint(loaded.plans[0])).toContain("Shortened");
+  });
 });

@@ -20,6 +20,8 @@ docker compose exec -e SYNC_ADMIN_PASSWORD_FILE=/run/secrets/admin_password supe
 
 服务默认只绑定 `127.0.0.1:8787`。公网使用 HTTPS 反向代理，不要直接暴露 HTTP 端口。
 
+桌面客户端取得编辑权后，可通过 `/v1/execution/end-day` 原子结束当前执行会话并保存日终复盘。请求会校验计划版本、会话版本和编辑权代次，带相同请求 ID 的重试会返回原结果，不会重复创建版本或结束会话。复盘随计划版本和历史记录保存；本机 `.txt` 仍由桌面端写入。
+
 ## 备份、升级与恢复
 
 在线一致性备份由 SQLite backup API 生成，不直接复制正在写入的主文件：

@@ -90,6 +90,7 @@ export class SyncClient {
   execution() { return this.request<ExecutionView>("/v1/execution"); }
   start(body: Record<string, unknown>) { return this.retryWrite<{ plan: ServerPlan; execution: ExecutionView }>("/v1/execution/start", { ...body, deviceId: this.device.id, leaseEpoch: this.lease?.epoch, requestId: crypto.randomUUID() }); }
   terminate(body: Record<string, unknown>) { return this.retryWrite<{ plan: ServerPlan; execution: ExecutionView }>("/v1/execution/terminate", { ...body, deviceId: this.device.id, leaseEpoch: this.lease?.epoch, requestId: crypto.randomUUID() }); }
+  endDay(body: Record<string, unknown>) { return this.retryWrite<{ plan: ServerPlan; execution: ExecutionView }>("/v1/execution/end-day", { ...body, deviceId: this.device.id, leaseEpoch: this.lease?.epoch, requestId: crypto.randomUUID() }); }
   devices() { return this.request<Array<{ id: string; name: string }>>("/v1/devices"); }
   revoke(id: string) { return this.request(`/v1/devices/${encodeURIComponent(id)}`, "DELETE"); }
   history(id: string) { return this.request<Array<{ id: string; version: number; savedAt: string }>>(`/v1/plans/${encodeURIComponent(id)}/history`); }

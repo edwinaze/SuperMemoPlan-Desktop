@@ -15,6 +15,27 @@ export interface Activity {
   rawLegacyPayload?: string;
 }
 
+export interface DayReviewRow {
+  activityId: string;
+  title: string;
+  plannedMinutes: number;
+  actualMinutes: number;
+  deltaMinutes: number;
+  startSeconds: number;
+  include: boolean;
+  note: string;
+}
+
+export interface DayReview {
+  planDate: string;
+  timezone: string;
+  endedAt: string;
+  sessionId?: string;
+  rows: DayReviewRow[];
+  summary: string;
+  updatedAt: string;
+}
+
 export interface PlanDocument {
   id: string;
   name: string;
@@ -31,6 +52,7 @@ export interface PlanDocument {
   terminated?: boolean;
   diagnostics?: string[];
   importErrors?: string[];
+  dayReview?: DayReview;
 }
 
 export interface ComputedActivity extends Activity {
@@ -56,4 +78,4 @@ export interface ScheduleResult {
   conflicts: string[];
 }
 
-export type ModalKind = "split" | "delays" | "totals" | "terminate" | "history" | "alarms" | "sync" | null;
+export type ModalKind = "split" | "delays" | "totals" | "history" | "alarms" | "sync" | "day-review" | null;

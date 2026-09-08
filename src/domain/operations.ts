@@ -125,6 +125,7 @@ export function resetPlan(plan: PlanDocument, rows: ComputedActivity[]): PlanDoc
   return {
     ...plan,
     terminated: false,
+    dayReview: undefined,
     activities: plan.activities.map((activity, index) => ({
       ...activity,
       lengthMinutes: optimal.get(activity.id) ?? activity.lengthMinutes,
@@ -142,6 +143,14 @@ export function terminatePlan(plan: PlanDocument, clock = currentClock()): PlanD
   return { ...plan, hours: (end - start) / 3600, terminated: true };
 }
 
+export function terminatePlanAt(plan: PlanDocument, endedAt: Date): PlanDocument {
+  const firstStart = plan.activities[0]?.start ?? "00:00";
+  const start = parseClock(firstStart);
+  const clock = `${endedAt.getHours().toString().padStart(2, "0")}:${endedAt.getMinutes().toString().padStart(2, "0")}`;
+  const end = normalizeClock(clock, start);
+  return { ...plan, hours: Math.min(plan.hours, Math.max(0, (end - start) / 3600)), terminated: true };
+}
+
 export function createDailyCopy(plan: PlanDocument, name: string): PlanDocument {
   return {
     ...plan,
@@ -155,6 +164,7 @@ export function createDailyCopy(plan: PlanDocument, name: string): PlanDocument 
     syncConfirmed: undefined,
     diagnostics: undefined,
     importErrors: undefined,
+    dayReview: undefined,
     archived: false,
     terminated: false,
     activities: plan.activities.map((activity) => ({

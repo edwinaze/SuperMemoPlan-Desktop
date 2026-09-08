@@ -238,6 +238,33 @@ describe("desktop plan workflows", () => {
     expect(parseSuperMemoPlan(vi.mocked(saveDefaultPlanText).mock.calls[0][1]).activities[1].rigid).toBe(true);
   });
 
+  it("ends a local day with a two-step review and freezes activity editing", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTitle("Menu"));
+    expect(screen.getByRole("menuitem", { name: "End day review" })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "End day review" }));
+    expect(screen.getByRole("dialog", { name: "End day review" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue to notes" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include First" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue to notes" }));
+    fireEvent.change(screen.getByLabelText("Day summary"), { target: { value: "Finished the important work." } });
+    const note = screen.getByLabelText("Note for First");
+    fireEvent.change(note, { target: { value: "Started late." } });
+    fireEvent.click(screen.getByRole("button", { name: "Save review" }));
+    await waitFor(() => expect(writeExistingText).toHaveBeenCalledTimes(1));
+    const saved = parseSuperMemoPlan(vi.mocked(writeExistingText).mock.calls[0][1]);
+    expect(saved.terminated).toBe(true);
+    expect(saved.dayReview?.summary).toBe("Finished the important work.");
+    expect(saved.dayReview?.rows.find(row => row.title === "First")?.note).toBe("Started late.");
+    expect(screen.getByLabelText("Activity 1")).toHaveAttribute("readonly");
+    expect(screen.getByTitle("Adjust")).toBeDisabled();
+    chooseMenu("Edit day review");
+    expect(await screen.findByRole("dialog", { name: "Edit day review" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("dialog").querySelector('button[title="Close"]')!);
+    chooseMenu("Export analysis HTML");
+    await waitFor(() => expect(saveText).toHaveBeenCalledWith("Day A - analysis.htm", expect.stringContaining("Finished the important work."), "htm"));
+  });
+
   it("does not create an archive copy when saving fails", async () => {
     vi.mocked(writeExistingText).mockRejectedValue(new Error("Disk full"));
     render(<App />);

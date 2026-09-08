@@ -44,7 +44,7 @@ export function Toolbar(props: ToolbarProps) {
     { label: "Delays", icon: AlarmClock, onClick: props.onDelays },
     { label: "Edit", icon: Pencil, onClick: props.onEdit, disabled: !props.canAct },
     { label: "Totals", icon: BarChart3, onClick: props.onTotals },
-    { label: "Adjust", icon: SlidersHorizontal, onClick: props.onAdjust },
+    { label: "Adjust", icon: SlidersHorizontal, onClick: props.onAdjust, disabled: !props.canAct },
     { label: "Split", icon: Scissors, onClick: props.onSplit, disabled: !props.canAct },
     { label: "Fix", icon: Wrench, onClick: props.onFix, disabled: !props.canAct },
   ];

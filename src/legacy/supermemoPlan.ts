@@ -1,5 +1,6 @@
 import type { Activity, LegacyActivitySnapshot, PlanDocument } from "../domain/types";
 import { createId, parseClock } from "../domain/time";
+import { dayReviewSchema } from "../domain/syncModel";
 
 const SOH = "\u0001";
 const recordPattern = /^(\d+)\s+(-|\d{1,2}:\d{2})\s?(.*)$/;
@@ -112,6 +113,16 @@ export function parseSuperMemoPlan(text: string, sourceName = "Imported schedule
     diagnostics.push("Missing Hours entry; using 0.");
     importErrors.push(diagnostics.at(-1)!);
   }
+  let dayReview: PlanDocument["dayReview"];
+  const reviewText = metadata.get("DayReview");
+  if (reviewText) {
+    try {
+      dayReview = dayReviewSchema.parse(JSON.parse(reviewText));
+    } catch {
+      diagnostics.push("Invalid DayReview metadata.");
+      importErrors.push(diagnostics.at(-1)!);
+    }
+  }
   const name = sourceName.replace(/\.txt$/i, "") || "noname";
   return {
     id: createId(),
@@ -121,6 +132,7 @@ export function parseSuperMemoPlan(text: string, sourceName = "Imported schedule
     activities,
     diagnostics,
     importErrors,
+    dayReview,
     archived: metadata.get("Archived") === "true",
     terminated: metadata.get("Terminated") === "true",
   };
@@ -156,6 +168,7 @@ export function serializeSuperMemoPlan(plan: PlanDocument): string {
   });
   if (plan.archived) metadata.push("Archived=true");
   if (plan.terminated) metadata.push("Terminated=true");
+  if (plan.dayReview) metadata.push(`DayReview=${JSON.stringify(plan.dayReview)}`);
   if (metadata.length) lines.push("[SuperMemoPlanDesktop]", ...metadata);
   return `${lines.join("\r\n")}\r\n`;
 }

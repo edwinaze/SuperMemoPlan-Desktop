@@ -50,4 +50,19 @@ describe("sync client contract", () => {
     expect(retry).toEqual(first);
     expect(first.requestId).toMatch(/^[0-9a-f-]{36}$/);
   });
+
+  it("retries a lost end-day response with the identical request id", async () => {
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("connection closed"))
+      .mockResolvedValueOnce(response({ plan: { ...plan, version: 4, terminated: true }, execution: { session: null } }) as Response);
+    const client = new SyncClient("http://localhost:8787");
+    client.token = "t"; client.device = { id: "d", name: "Desktop" };
+    client.lease = { deviceId: "d", epoch: 5, expiresAt: Date.now() + 60_000 };
+    await client.endDay({ sessionId: "session", executionVersion: 1, baseVersion: 3,
+      endedAt: "2026-09-08T01:15:00.000Z", review: { planDate: "2026-09-08", timezone: "UTC",
+        endedAt: "2026-09-08T01:15:00.000Z", rows: [], summary: "Done", updatedAt: "2026-09-08T01:15:01.000Z" } });
+    const first = JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body));
+    const retry = JSON.parse(String(vi.mocked(fetch).mock.calls[1][1]?.body));
+    expect(retry).toEqual(first);
+    expect(first.requestId).toMatch(/^[0-9a-f-]{36}$/);
+  });
 });

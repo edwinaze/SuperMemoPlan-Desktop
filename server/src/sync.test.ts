@@ -123,6 +123,40 @@ test("starting another plan requires an explicit session replacement and ends th
   assert.equal(f.store.plan(f.user.id, first.id)?.terminated, true);
 });
 
+test("end-day saves the review and terminates the session atomically and idempotently", t => {
+  const f = fixture(t, Date.parse("2026-09-08T00:30:00Z"));
+  const writer = lease(f.store, f.actor);
+  const document = plan();
+  const saved = f.store.commit(f.actor, { plan: document, baseVersion: 0, deviceId: f.actor.deviceId,
+    leaseEpoch: writer.epoch, requestId: randomUUID() });
+  const started = f.store.start(f.actor, { planId: document.id, activityId: document.activities[0].id,
+    planDate: "2026-09-08", timezone: "Asia/Shanghai", baseVersion: saved.version,
+    executionVersion: 0, replaceSessionId: null, deviceId: f.actor.deviceId,
+    leaseEpoch: writer.epoch, requestId: randomUUID() });
+  f.setTime(Date.parse("2026-09-08T00:30:30Z"));
+  const endedAt = new Date(Date.parse("2026-09-08T00:30:30Z")).toISOString();
+  const review = { planDate: "2026-09-08", timezone: "Asia/Shanghai", endedAt,
+    sessionId: started.execution.session!.id, rows: document.activities.map((activity, index) => ({
+      activityId: activity.id, title: activity.title, plannedMinutes: activity.lengthMinutes,
+      actualMinutes: index === 0 ? 45 : 0, deltaMinutes: index === 0 ? -15 : -60,
+      startSeconds: 8 * 3600 + 30 * 60, include: true, note: index === 0 ? "Stopped early" : "",
+    })), summary: "Stopped for the day.", updatedAt: endedAt };
+  const input = { baseVersion: started.plan.version, executionVersion: started.execution.session!.version,
+    sessionId: started.execution.session!.id, endedAt, review, deviceId: f.actor.deviceId,
+    leaseEpoch: writer.epoch, requestId: randomUUID() };
+  const first = f.store.endDay(f.actor, input);
+  const replay = f.store.endDay(f.actor, input);
+  assert.deepEqual(replay, first);
+  assert.equal(first.plan.terminated, true);
+  assert.deepEqual(first.plan.dayReview, review);
+  assert.equal(first.execution.session?.status, "terminated");
+  assert.equal(f.store.plan(f.user.id, document.id)?.version, 3);
+  assert.equal(f.store.history(f.user.id, document.id).length, 2);
+  f.reopen();
+  assert.equal(f.store.plan(f.user.id, document.id)?.dayReview?.summary, "Stopped for the day.");
+  assert.equal(f.store.execution(f.user.id).session?.status, "terminated");
+});
+
 test("execution rejects an invalid IANA time zone without changing the plan", t => {
   const f = fixture(t);
   const writer = lease(f.store, f.actor);

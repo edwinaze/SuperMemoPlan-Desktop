@@ -1,6 +1,7 @@
 import type { PlanDocument } from "../domain/types";
 import { parseClock } from "../domain/time";
 import { serializeSuperMemoPlan } from "../legacy/supermemoPlan";
+import { dayReviewSchema } from "../domain/syncModel";
 
 const WORKSPACE_KEY = "supermemo-plan-workspace-v1";
 const BACKUP_KEY = `${WORKSPACE_KEY}-backup`;
@@ -27,6 +28,9 @@ function validPlan(value: unknown): value is PlanDocument {
     || (plan.syncScope !== undefined && typeof plan.syncScope !== "string")
     || (plan.syncConfirmed !== undefined && typeof plan.syncConfirmed !== "string")
     || (plan.sourceName !== undefined && typeof plan.sourceName !== "string")) return false;
+  if (plan.dayReview !== undefined) {
+    try { dayReviewSchema.parse(plan.dayReview); } catch { return false; }
+  }
   const ids = new Set<string>();
   for (const activity of plan.activities) {
     if (!activity || typeof activity.id !== "string" || ids.has(activity.id)
