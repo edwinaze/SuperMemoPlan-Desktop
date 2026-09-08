@@ -45,7 +45,7 @@ export function executionView(plan: SyncedPlan | undefined, session: ExecutionSe
 }
 export function beginExecution(plan: SyncedPlan, activityId: string, date: string, timezone: string, now: number): SyncedPlan {
   if (!plan.activities.some(a => a.id === activityId)) throw new Error("ACTIVITY_NOT_FOUND");
-  const next = sharedPlan(beginActivity({ ...plan, terminated: false, archived: false }, activityId, parts(now, timezone).clock));
+  const next = sharedPlan(beginActivity({ ...plan, terminated: false, archived: false, dayReview: undefined }, activityId, parts(now, timezone).clock));
   const schedule = computeSchedule(next);
   const row = schedule.rows.find(r => r.id === activityId)!;
   if (schedule.conflicts.length || row.actLenSeconds <= 0 || now < wallInstant(date, row.startSeconds, timezone) || now >= wallInstant(date, row.startSeconds + row.actLenSeconds, timezone)) throw new Error("SCHEDULE_CONFLICT");

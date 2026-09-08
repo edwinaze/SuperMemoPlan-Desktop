@@ -15,7 +15,7 @@ export async function createApp(store: Store, secret: string, logger: FastifySer
   await app.register(websocket, { options: { maxPayload: 4096 } });
   const actor = (req: FastifyRequest) => req.user as Actor;
   const authenticate = async (req: FastifyRequest) => { try { await req.jwtVerify(); const a = actor(req); if (!store.device(a.sub, a.deviceId)) throw Error(); } catch { throw new Error("UNAUTHORIZED"); } };
-  const codeMap: Record<string, number> = { UNAUTHORIZED: 401, NOT_FOUND: 404, LEASE_HELD: 409, LEASE_EXPIRED: 409, VERSION_CONFLICT: 409, EXECUTION_VERSION_CONFLICT: 409, EXECUTION_ALREADY_RUNNING: 409, REQUEST_ID_REUSED: 409, SCHEDULE_CONFLICT: 409, ACTIVITY_NOT_FOUND: 422, INVALID_DATE: 422, INVALID_TIMEZONE: 422, NONEXISTENT_LOCAL_TIME: 422, INVALID_REVIEW: 422, INVALID_END_TIME: 422 };
+  const codeMap: Record<string, number> = { UNAUTHORIZED: 401, NOT_FOUND: 404, LEASE_HELD: 409, LEASE_EXPIRED: 409, VERSION_CONFLICT: 409, EXECUTION_VERSION_CONFLICT: 409, EXECUTION_ALREADY_RUNNING: 409, REQUEST_ID_REUSED: 409, SCHEDULE_CONFLICT: 409, PLAN_TERMINATED: 409, PLAN_ARCHIVED: 409, ACTIVITY_NOT_FOUND: 422, INVALID_DATE: 422, INVALID_TIMEZONE: 422, NONEXISTENT_LOCAL_TIME: 422, INVALID_REVIEW: 422, INVALID_END_TIME: 422 };
   app.setErrorHandler((error, request, reply) => {
     const code = error instanceof z.ZodError ? "INVALID_REQUEST" : error instanceof Error && codeMap[error.message] ? error.message : "REQUEST_FAILED";
     app.log.warn({ operation: request.routeOptions.url, deviceId: (request.user as Actor | undefined)?.deviceId, code }, "request failed");

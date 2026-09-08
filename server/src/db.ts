@@ -89,6 +89,13 @@ export class Store {
   private change(userId: string, kind: string, id?: string) { this.db.prepare("INSERT INTO changes(user_id,plan_id,kind,created_at) VALUES(?,?,?,?)").run(userId, id ?? null, kind, new Date(this.clock()).toISOString()); this.db.prepare("DELETE FROM changes WHERE user_id=? AND cursor < (SELECT MAX(cursor)-10000 FROM changes WHERE user_id=?)").run(userId, userId); }
   private savePlan(userId: string, plan: SyncedPlan, baseVersion: number): ServerPlan {
     const previous = this.plan(userId, plan.id); if ((previous?.version ?? 0) !== baseVersion) throw new Error("VERSION_CONFLICT");
+    if (previous?.terminated) {
+      const priorBody = JSON.stringify({ name: previous.name, hours: previous.hours, activities: previous.activities,
+        terminated: previous.terminated });
+      const nextBody = JSON.stringify({ name: plan.name, hours: plan.hours, activities: plan.activities,
+        terminated: plan.terminated });
+      if (priorBody !== nextBody || (previous.dayReview && !plan.dayReview)) throw new Error("PLAN_TERMINATED");
+    }
     const version = baseVersion + 1; const now = new Date(this.clock()).toISOString();
     if (previous) this.db.prepare("INSERT INTO history VALUES(?,?,?,?,?)").run(randomUUID(), plan.id, previous.version, previous.updatedAt, JSON.stringify(previous));
     this.db.prepare("INSERT INTO plans VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at,body=excluded.body").run(plan.id, userId, version, now, JSON.stringify(plan));
@@ -104,6 +111,8 @@ export class Store {
     if ((current?.version ?? 0) !== input.executionVersion) throw new Error("EXECUTION_VERSION_CONFLICT");
     if (current?.status === "running" && current.planId !== input.planId && input.replaceSessionId !== current.id) throw new Error("EXECUTION_ALREADY_RUNNING");
     const plan = this.plan(actor.sub, input.planId); if (!plan) throw new Error("NOT_FOUND");
+    if (plan.terminated) throw new Error("PLAN_TERMINATED");
+    if (plan.archived) throw new Error("PLAN_ARCHIVED");
     const now = this.clock();
     const next = beginExecution(plan, input.activityId, input.planDate, input.timezone, now);
     if (current?.status === "running" && current.planId !== input.planId) {

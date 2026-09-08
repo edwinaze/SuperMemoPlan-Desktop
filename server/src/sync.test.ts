@@ -155,6 +155,11 @@ test("end-day saves the review and terminates the session atomically and idempot
   f.reopen();
   assert.equal(f.store.plan(f.user.id, document.id)?.dayReview?.summary, "Stopped for the day.");
   assert.equal(f.store.execution(f.user.id).session?.status, "terminated");
+  const ended = f.store.plan(f.user.id, document.id)!;
+  const { version: _version, updatedAt: _updatedAt, ...endedBody } = ended;
+  assert.throws(() => f.store.commit(f.actor, { plan: { ...endedBody,
+    name: "should remain frozen" }, baseVersion: 3, deviceId: f.actor.deviceId,
+    leaseEpoch: writer.epoch, requestId: randomUUID() }), { message: "PLAN_TERMINATED" });
 });
 
 test("execution rejects an invalid IANA time zone without changing the plan", t => {
