@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SuperMemo Plan Desktop",
+  "version": "0.1.7",
+  "identifier": "com.supermemoplan.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:4173",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Schedule plan",
+        "decorations": false,
+        "width": 1040,
+        "height": 650,
+        "minWidth": 720,
+        "minHeight": 360,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "nsis",
+    "shortDescription": "SuperMemo-compatible Plan scheduler"
+  }
+}

@@ -1,0 +1,342 @@
+openapi: 3.1.0
+info:
+  title: SuperMemo Plan Sync API
+  version: 1.0.0
+  description: Single-account, versioned synchronization and execution-control API.
+servers:
+  - url: http://127.0.0.1:8787
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      security: []
+      responses:
+        '200':
+          description: Database is reachable.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Health' } } }
+  /v1/auth/login:
+    post:
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Credentials' }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { description: Login rate limit reached. }
+  /v1/auth/refresh:
+    post:
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties: { refreshToken: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/Credentials' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/auth/logout:
+    post:
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /v1/devices:
+    get:
+      responses:
+        '200':
+          description: Active devices.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Device' } }
+  /v1/devices/{id}:
+    delete:
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { $ref: '#/components/responses/Ok' }
+  /v1/snapshot:
+    get:
+      responses:
+        '200':
+          description: Consistent plans, lease, execution and change cursor snapshot.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Snapshot' } } }
+  /v1/plans:
+    get:
+      responses:
+        '200':
+          description: All published plans.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plans]
+                properties: { plans: { type: array, items: { $ref: '#/components/schemas/ServerPlan' } } }
+  /v1/plans/{id}:
+    get:
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: Plan, content: { application/json: { schema: { $ref: '#/components/schemas/ServerPlan' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/plans/{id}/commit:
+    post:
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/CommitRequest' } } }
+      responses:
+        '200': { description: Confirmed plan version, content: { application/json: { schema: { $ref: '#/components/schemas/ServerPlan' } } } }
+        '409': { description: Version, lease or request-ID conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+  /v1/plans/{id}/history:
+    get:
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200':
+          description: Most recent historical versions.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
+  /v1/plans/{id}/history/{versionId}:
+    get:
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { in: path, name: versionId, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Historical plan body, content: { application/json: { schema: { $ref: '#/components/schemas/ServerPlan' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/lease:
+    get:
+      responses:
+        '200':
+          description: Current workspace writer lease, including expired leases.
+          content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/WriterLease' }, { type: 'null' }] } } }
+  /v1/lease/acquire:
+    post:
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LeaseRequest' } } } }
+      responses:
+        '200': { $ref: '#/components/responses/Lease' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/lease/renew:
+    post:
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LeaseRequest' } } } }
+      responses:
+        '200': { $ref: '#/components/responses/Lease' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/lease/release:
+    post:
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/LeaseRequest' } } } }
+      responses:
+        '200': { $ref: '#/components/responses/Lease' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/execution:
+    get:
+      responses:
+        '200': { description: Current execution derived at server time, content: { application/json: { schema: { $ref: '#/components/schemas/ExecutionView' } } } }
+  /v1/execution/start:
+    post:
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/StartRequest' } } } }
+      responses:
+        '200': { description: Updated plan and execution, content: { application/json: { schema: { $ref: '#/components/schemas/ExecutionResult' } } } }
+        '409': { description: Lease, version, schedule or existing-session conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/execution/terminate:
+    post:
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/TerminateRequest' } } } }
+      responses:
+        '200': { description: Updated plan and execution, content: { application/json: { schema: { $ref: '#/components/schemas/ExecutionResult' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/changes:
+    get:
+      parameters:
+        - in: query
+          name: after
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200': { description: Ordered change page; reset=true requires a new snapshot, content: { application/json: { schema: { $ref: '#/components/schemas/ChangePage' } } } }
+  /v1/events:
+    get:
+      description: WebSocket endpoint. The first client message must be JSON `{token, after}`; subsequent server messages are cursor change pages.
+      responses:
+        '101': { description: WebSocket upgrade accepted. }
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    Id: { in: path, name: id, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+  responses:
+    Ok: { description: Command accepted, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean, const: true } } } } } }
+    Error: { description: Request rejected, content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+    Credentials: { description: Rotating access and refresh credentials, content: { application/json: { schema: { $ref: '#/components/schemas/Credentials' } } } }
+    Lease: { description: Writer lease, content: { application/json: { schema: { $ref: '#/components/schemas/WriterLease' } } } }
+  schemas:
+    Health:
+      type: object
+      required: [ok, schema]
+      properties: { ok: { type: boolean }, schema: { type: integer } }
+    Problem:
+      type: object
+      required: [error]
+      properties: { error: { type: string } }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password, deviceName]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 100 }
+        password: { type: string, format: password, minLength: 1, maxLength: 1024 }
+        deviceName: { type: string, minLength: 1, maxLength: 100 }
+    Device:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        createdAt: { type: string, format: date-time }
+    Credentials:
+      type: object
+      required: [accessToken, refreshToken, expiresIn, accountId, device]
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        expiresIn: { type: integer, const: 900 }
+        accountId: { type: string }
+        device: { $ref: '#/components/schemas/Device' }
+    Activity:
+      type: object
+      additionalProperties: false
+      required: [id, title, start, lengthMinutes, rigid]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128 }
+        title: { type: string, maxLength: 1000 }
+        start: { oneOf: [{ type: string, pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$' }, { type: 'null' }] }
+        lengthMinutes: { type: number, minimum: 0, maximum: 1440 }
+        rigid: { type: boolean }
+    SyncedPlan:
+      type: object
+      additionalProperties: false
+      required: [id, name, hours, activities, archived, terminated]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128 }
+        name: { type: string, minLength: 1, maxLength: 300 }
+        hours: { type: number, minimum: 0, maximum: 48 }
+        activities: { type: array, maxItems: 5000, items: { $ref: '#/components/schemas/Activity' } }
+        archived: { type: boolean }
+        terminated: { type: boolean }
+    ServerPlan:
+      allOf:
+        - { $ref: '#/components/schemas/SyncedPlan' }
+        - type: object
+          required: [version, updatedAt]
+          properties:
+            version: { type: integer, minimum: 1 }
+            updatedAt: { type: string, format: date-time }
+    WriteBase:
+      type: object
+      required: [baseVersion, deviceId, leaseEpoch, requestId]
+      properties:
+        baseVersion: { type: integer, minimum: 0 }
+        deviceId: { type: string, minLength: 1, maxLength: 128 }
+        leaseEpoch: { type: integer, minimum: 0 }
+        requestId: { type: string, format: uuid }
+    CommitRequest:
+      allOf:
+        - { $ref: '#/components/schemas/WriteBase' }
+        - type: object
+          required: [plan]
+          properties: { plan: { $ref: '#/components/schemas/SyncedPlan' } }
+    LeaseRequest:
+      type: object
+      additionalProperties: false
+      required: [deviceId, leaseEpoch, requestId]
+      properties:
+        deviceId: { type: string }
+        leaseEpoch: { type: integer, minimum: 0 }
+        requestId: { type: string, format: uuid }
+        takeover: { type: boolean, default: false }
+    WriterLease:
+      type: object
+      required: [deviceId, epoch, expiresAt]
+      properties:
+        deviceId: { type: string }
+        deviceName: { type: string }
+        epoch: { type: integer, minimum: 1 }
+        expiresAt: { type: integer, description: Unix epoch milliseconds. }
+    ExecutionSession:
+      type: object
+      required: [id, planId, planDate, timezone, startedAt, status, version]
+      properties:
+        id: { type: string }
+        planId: { type: string }
+        planDate: { type: string, format: date }
+        timezone: { type: string, description: IANA time-zone identifier. }
+        startedAt: { type: string, format: date-time }
+        status: { type: string, enum: [running, terminated, completed] }
+        version: { type: integer, minimum: 1 }
+    ExecutionView:
+      type: object
+      required: [session, currentActivityId, serverTime, endsAt, conflicts]
+      properties:
+        session: { oneOf: [{ $ref: '#/components/schemas/ExecutionSession' }, { type: 'null' }] }
+        currentActivityId: { oneOf: [{ type: string }, { type: 'null' }] }
+        serverTime: { type: string, format: date-time }
+        endsAt: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        conflicts: { type: array, items: { type: string } }
+    StartRequest:
+      allOf:
+        - { $ref: '#/components/schemas/WriteBase' }
+        - type: object
+          required: [planId, activityId, planDate, timezone, executionVersion, replaceSessionId]
+          properties:
+            planId: { type: string }
+            activityId: { type: string }
+            planDate: { type: string, format: date }
+            timezone: { type: string }
+            executionVersion: { type: integer, minimum: 0 }
+            replaceSessionId: { oneOf: [{ type: string }, { type: 'null' }] }
+    TerminateRequest:
+      allOf:
+        - { $ref: '#/components/schemas/WriteBase' }
+        - type: object
+          required: [sessionId, executionVersion]
+          properties:
+            sessionId: { type: string }
+            executionVersion: { type: integer, minimum: 0 }
+    ExecutionResult:
+      type: object
+      required: [plan, execution]
+      properties:
+        plan: { $ref: '#/components/schemas/ServerPlan' }
+        execution: { $ref: '#/components/schemas/ExecutionView' }
+    HistoryEntry:
+      type: object
+      required: [id, version, savedAt]
+      properties:
+        id: { type: string }
+        version: { type: integer }
+        savedAt: { type: string, format: date-time }
+    Change:
+      type: object
+      required: [cursor, kind]
+      properties:
+        cursor: { type: integer }
+        planId: { oneOf: [{ type: string }, { type: 'null' }] }
+        kind: { type: string }
+    ChangePage:
+      type: object
+      required: [changes, reset, cursor, hasMore]
+      properties:
+        changes: { type: array, items: { $ref: '#/components/schemas/Change' } }
+        reset: { type: boolean }
+        cursor: { type: integer }
+        hasMore: { type: boolean }
+    Snapshot:
+      type: object
+      required: [plans, lease, execution, cursor]
+      properties:
+        plans: { type: array, items: { $ref: '#/components/schemas/ServerPlan' } }
+        lease: { oneOf: [{ $ref: '#/components/schemas/WriterLease' }, { type: 'null' }] }
+        execution: { $ref: '#/components/schemas/ExecutionView' }
+        cursor: { type: integer }

@@ -1,0 +1,37 @@
+[package]
+name = "supermemo-plan-desktop"
+version = "0.1.7"
+description = "A compatible desktop implementation of SuperMemo Plan"
+authors = ["SuperMemo Plan Desktop contributors"]
+edition = "2021"
+
+[lib]
+name = "supermemo_plan_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-persisted-scope = "2"
+tauri-plugin-clipboard-manager = "2"
+tempfile = "3"
+sha2 = "0.10"
+rodio = { version = "0.20", default-features = false }
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+tokio = { version = "1", features = ["time", "sync"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
