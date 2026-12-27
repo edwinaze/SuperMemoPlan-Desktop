@@ -1,6 +1,6 @@
 [package]
 name = "supermemo-plan-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "A compatible desktop implementation of SuperMemo Plan"
 authors = ["SuperMemo Plan Desktop contributors"]
 edition = "2021"

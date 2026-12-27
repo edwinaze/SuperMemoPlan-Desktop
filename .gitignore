@@ -11,6 +11,8 @@ artifacts/
 *.keystore
 *.dpapi
 *.key
+sync-ca.json
+sync-issuer.pem
 
 # Secrets, local databases and emergency evidence never belong in source control.
 .env

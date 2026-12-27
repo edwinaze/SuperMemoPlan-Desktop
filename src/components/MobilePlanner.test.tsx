@@ -49,6 +49,13 @@ it("edits an activity, restores it after restart and opens Android sync settings
   expect(screen.getByRole("button", { name: "History" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Sync" }));
   expect(screen.getByLabelText("Device name")).toHaveValue("Android");
+  expect(screen.getByLabelText("Server URL")).toHaveValue("");
+  expect(screen.getByRole("button", {name:"Test connection"})).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Server URL"), {target:{value:"   "}});
+  expect(screen.getByRole("button", {name:"Test connection"})).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Server URL"), {target:{value:"https://sync.example.com"}});
+  expect(screen.getByRole("button", {name:"Test connection"})).toBeEnabled();
+  expect(localStorage.getItem("supermemo-plan-sync-url")).toBeNull();
 });
 
 it("reveals actions by swiping, confirms deletion and supports undo", () => {

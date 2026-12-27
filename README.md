@@ -2,15 +2,15 @@
 
 一个兼容 SuperMemo Plan 文件格式的 Windows/macOS 日程规划工具。Android 端提供触屏时间线，与桌面端使用同一套排程、离线队列、冲突管理和云端历史记录。
 
-## 桌面版 v1.0.0
+## 桌面版 v1.0.1
 
-[版本下载与校验文件](https://github.com/edwinaze/SuperMemoPlan-Desktop/releases/tag/v1.0.0)
+[版本下载与校验文件](https://github.com/edwinaze/SuperMemoPlan-Desktop/releases/tag/v1.0.1)
 
 | 平台 | 文件 | 使用方式 |
 | --- | --- | --- |
-| Windows x64 | `SuperMemoPlan-1.0.0-Windows-x64.exe` | 放入可写目录，双击启动。 |
-| Windows x64 安装版 | `SuperMemoPlan-1.0.0-Windows-x64-Setup.exe` | 运行安装程序。需要系统通知时优先选择此版本。 |
-| macOS 通用版 | `SuperMemoPlan-1.0.0-macOS-universal.dmg` | 支持 Apple 芯片和 Intel。打开镜像，将应用复制到本机后启动。 |
+| Windows x64 | `SuperMemoPlan-1.0.1-Windows-x64.exe` | 放入可写目录，双击启动。 |
+| Windows x64 安装版 | `SuperMemoPlan-1.0.1-Windows-x64-Setup.exe` | 运行安装程序。需要系统通知时优先选择此版本。 |
+| macOS 通用版 | `SuperMemoPlan-1.0.1-macOS-universal.dmg` | 支持 Apple 芯片和 Intel。打开镜像，将应用复制到本机后启动。 |
 
 Windows 包未使用代码签名证书。macOS 包使用临时签名，未经 Apple 公证。系统可能提示无法验证开发者。可用发布页中的 `SHA256SUMS.txt` 核对文件。
 
@@ -20,7 +20,7 @@ Windows 包未使用代码签名证书。macOS 包使用临时签名，未经 Ap
 
 ![SuperMemo Plan 桌面版操作演示](docs/desktop-preview.gif)
 
-## 跨设备使用（桌面 1.0.0 / Android 0.1.11）
+## 跨设备使用（桌面 1.0.1 / Android 0.1.11）
 
 1. 桌面端点击云朵，Android 端打开「设置 → 同步」。填写自己的同步服务地址。首次登录先点「测试连接」，再输入同步账号和密码。
 2. 在有编辑权的设备上勾选要分享的本地日程，点击 `Publish selected`。新建日程默认存在本机。其他设备登录同一账号后，可从顶部日程列表中选择带有 `Cloud` 标记的日程。
@@ -102,6 +102,17 @@ docker compose exec -e SYNC_ADMIN_PASSWORD_FILE=/run/secrets/admin_password supe
 桌面端点击工具栏云朵按钮连接服务端。只有你勾选并发布的日程会上传，之后的编辑会自动同步。另一设备可实时查看更新，接管编辑权后才能修改。桌面端通过 WebSocket 接收变更通知并增量拉取，断线后自动补拉。离线编辑会保留在本地，恢复编辑权后再提交。点击 `Pull server plans` 可手动从服务器重新读取全部日程。接口见 `server/openapi.yaml`。
 
 新安装的客户端不预填同步地址。请在同步设置中输入自己的 HTTPS 服务地址，例如 `https://sync.example.com`。登录成功后仅在本机记住该地址。切换服务器前请先同步待上传的修改并退出登录。
+
+桌面端默认验证系统信任的 HTTPS 证书。使用私有 CA 时，可以将 `sync-ca.json` 放入当前用户的应用配置目录，Windows 使用 `%APPDATA%\com.supermemoplan.desktop`，macOS 使用 `~/Library/Application Support/com.supermemoplan.desktop`。配置只影响匹配的 HTTPS 服务及对应的 WebSocket 连接，不会自动填入服务器地址或修改系统信任库。Android 使用系统信任的证书。
+
+```json
+{
+  "origin": "https://sync.example.com",
+  "pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+}
+```
+
+`origin` 填写协议、主机及非默认端口，省略路径和末尾斜杠。`pem` 只填写你已核验的 CA 公共证书。请勿放入私钥或将本机配置提交到仓库。
 
 ### 同步冲突
 
