@@ -2,6 +2,24 @@
 
 一个兼容 SuperMemo Plan 文件格式的 Windows/macOS 日程规划工具。Android 端提供触屏时间线，与桌面端使用同一套排程、离线队列、冲突管理和云端历史记录。
 
+## 桌面版 v1.0.0
+
+[版本下载与校验文件](https://github.com/edwinaze/SuperMemoPlan-Desktop/releases/tag/v1.0.0)
+
+| 平台 | 文件 | 使用方式 |
+| --- | --- | --- |
+| Windows x64 | `SuperMemoPlan-1.0.0-Windows-x64.exe` | 放入可写目录，双击启动。 |
+| Windows x64 安装版 | `SuperMemoPlan-1.0.0-Windows-x64-Setup.exe` | 运行安装程序。需要系统通知时优先选择此版本。 |
+| macOS 通用版 | `SuperMemoPlan-1.0.0-macOS-universal.dmg` | 支持 Apple 芯片和 Intel。打开镜像，将应用复制到本机后启动。 |
+
+Windows 包未使用代码签名证书。macOS 包使用临时签名，未经 Apple 公证。系统可能提示无法验证开发者。可用发布页中的 `SHA256SUMS.txt` 核对文件。
+
+### 桌面操作预览
+
+下面的动图使用示例日程录制，展示修改任务时长、自动重排、查看时长变化和分类统计。
+
+![SuperMemo Plan 桌面版操作演示](docs/desktop-preview.gif)
+
 ## 跨设备使用（桌面 1.0.0 / Android 0.1.11）
 
 1. 桌面端点击云朵，Android 端打开「设置 → 同步」。填写自己的同步服务地址。首次登录先点「测试连接」，再输入同步账号和密码。
