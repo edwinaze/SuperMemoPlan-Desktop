@@ -10,10 +10,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - name: Install dependencies
@@ -29,8 +29,9 @@ jobs:
         run: |
           pnpm tauri build --target universal-apple-darwin --bundles app
           app="src-tauri/target/universal-apple-darwin/release/bundle/macos/SuperMemo Plan Desktop.app"
-          bin="$app/Contents/MacOS/supermemo-plan-desktop"
-          lipo -verify_arch x86_64 arm64 "$bin"
+          bin="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          lipo -archs "$bin"
+          lipo "$bin" -verify_arch x86_64 arm64
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           version=$(node -p "require('./package.json').version")
@@ -39,7 +40,12 @@ jobs:
           ditto "$app" "image/SuperMemo Plan Desktop.app"
           ln -s /Applications image/Applications
           dmg="SuperMemoPlan-$version-macOS-universal.dmg"
-          hdiutil create -volname "SuperMemo Plan" -srcfolder image -format UDZO "$dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -ov -volname "SuperMemo Plan" -srcfolder image -format UDZO "$dmg"; then
+              break
+            fi
+            sleep 5
+          done
           hdiutil verify "$dmg"
           shasum -a 256 "$dmg"
       - uses: actions/upload-artifact@v4
@@ -48,3 +54,16 @@ jobs:
           path: "*.dmg"
           if-no-files-found: error
           retention-days: 7
+      - name: Keep the app for troubleshooting if packaging fails
+        if: failure()
+        run: |
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/SuperMemo Plan Desktop.app"
+          if test -d "$app"; then
+            ditto -c -k --sequesterRsrc --keepParent "$app" macos-app.zip
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: macOS-app
+          path: macos-app.zip
+          retention-days: 2
