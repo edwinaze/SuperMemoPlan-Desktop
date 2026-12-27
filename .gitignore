@@ -4,6 +4,13 @@ src-tauri/target/
 src-tauri/target-*/
 *.log
 .DS_Store
+artifacts/
+*.tsbuildinfo
+*.p12
+*.jks
+*.keystore
+*.dpapi
+*.key
 
 # Secrets, local databases and emergency evidence never belong in source control.
 .env

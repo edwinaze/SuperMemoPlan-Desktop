@@ -566,7 +566,7 @@ button {
 
 .statusbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   align-items: center;
   min-width: 0;
   color: #aebcc3;
@@ -629,6 +629,46 @@ button {
   height: 31px;
   padding-left: 10px;
   background: #008fc7;
+}
+
+.dialog-wide {
+  width: min(720px, 100%);
+  display: flex;
+  flex-direction: column;
+}
+.dialog-wide > header, .dialog-wide > footer { flex: none; }
+.dialog-wide .dialog-content { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+.cloud-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
+.cloud-picker label { min-width: 0; }
+.cloud-comparison { max-height: 355px; overflow: auto; border: 1px solid #52636c; }
+.cloud-comparison table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.cloud-comparison th, .cloud-comparison td {
+  padding: 7px 9px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid #374852;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+.cloud-comparison thead th { position: sticky; top: 0; background: #31444e; }
+.cloud-comparison th:first-child { width: 18%; color: #c1d2db; }
+.cloud-comparison td + td { border-left: 1px solid #374852; }
+.cloud-comparison .changed { background: #303125; }
+.cloud-comparison .changed th, .dialog .conflict-link, .dialog-message.status-warning { color: #ffcf73; }
+.dialog-wide button:disabled { opacity: .6; }
+@media (max-height: 450px) {
+  .dialog-wide .dialog-content { max-height: calc(100vh - 114px); gap: 6px; padding: 6px 10px; }
+  .dialog-wide .cloud-picker label { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
+  .cloud-comparison th, .cloud-comparison td { padding: 3px 7px; }
+}
+.undo-button.has-conflicts { color: #ffcf73; background: #674719; }
+.statusbar .conflict-link {
+  color: #ffcf73;
+  background: transparent;
+  border: 0;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .dialog h2 {
@@ -912,10 +952,10 @@ button.sound-preview { display: grid; place-items: center; width: 32px; min-widt
   }
 
   .statusbar {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
   }
 
-  .statusbar span:last-child {
+  .statusbar span:nth-child(n+3) {
     display: none;
   }
 }

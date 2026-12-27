@@ -78,4 +78,4 @@ export interface ScheduleResult {
   conflicts: string[];
 }
 
-export type ModalKind = "split" | "delays" | "totals" | "history" | "alarms" | "sync" | "day-review" | null;
+export type ModalKind = "split" | "delays" | "totals" | "history" | "cloud-history" | "sync-conflicts" | "alarms" | "sync" | "day-review" | null;

@@ -2,22 +2,27 @@ import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction 
 import { Bell, ChevronDown, Cloud, Minus, Redo2, Square, Undo2, X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { flushSync } from "react-dom";
+import { defaultPhoneMinutes, MobilePlanner } from "./components/MobilePlanner";
+import { mobile, vault } from "./platform/mobile";
+import { tr } from "./platform/mobileLanguage";
 import { Toolbar } from "./components/Toolbar";
 import { PlanMenu } from "./components/PlanMenu";
 import { PlanGrid } from "./components/PlanGrid";
 import { AlarmDialog } from "./components/AlarmDialog";
 import { DayReviewDialog } from "./components/DayReviewDialog";
 import { VersionHistoryDialog } from "./components/VersionHistoryDialog";
+import { CloudVersionsDialog, type CloudAction } from "./components/CloudVersionsDialog";
 import { SyncDialog } from "./components/SyncDialog";
 import { emptyHistory, recordEdit, stepHistory, type EditHistory } from "./domain/history";
 import { alarmDate, buildAlarmEvents, decodeAlarmSettings, defaultAlarmSettings, type AlarmEvent, type AlarmSettings } from "./domain/alarms";
 import { acknowledgeAlarm, configureAlarm, listenForAlarms } from "./platform/alarms";
-import { SyncClient, planFromServer, type ServerPlan, type SyncStatus } from "./platform/sync";
+import { SyncClient, planFromServer, type Lease, type SyncStatus } from "./platform/sync";
+import { watchSnapshots } from "./platform/syncFeed";
 import { sharedPlan, syncFingerprint, type ExecutionView } from "./domain/syncModel";
-import { executionView, terminateExecution } from "./domain/execution";
+import { beginExecution, executionView, terminateExecution } from "./domain/execution";
 import { buildDayReview } from "./domain/dayReview";
-import { acknowledgePlanEdit, pendingPlanEdits, preparePlanEdit, preservePlanConflict,
-  queuePlanEdit, resetPlanEditLease } from "./platform/syncStore";
+import { acknowledgePlanEdit, dismissPlanConflict, pendingPlanEdits, planConflicts, preparePlanEdit, preservePlanConflict, type PlanConflict,
+  queuePlanEdit, sendQueuedEdit } from "./platform/syncStore";
 import {
   ConfirmDialog,
   DelayDialog,
@@ -69,13 +74,20 @@ function loadPreferences(): Preferences {
   }
 }
 
+// Old plans may contain zero-minute placeholders. Only a deliberate start
+// gives one a duration, leaving the other placeholders and end markers intact.
+function withStartDuration(plan: PlanDocument, activityId: string) {
+  return plan.activities.find(item => item.id === activityId)?.lengthMinutes === 0
+    ? updateActivity(plan, activityId, {lengthMinutes:defaultPhoneMinutes}) : plan;
+}
+
 function newPlan(): PlanDocument {
   return {
     id: createId(),
     name: formatPlanDate(),
     hours: 8,
     activities: [
-      { id: createId(), lengthMinutes: 0, start: "08:00", title: "New activity", rigid: false },
+      { id: createId(), lengthMinutes: mobile ? defaultPhoneMinutes : 0, start: "08:00", title: tr("New activity","新任务"), rigid: false },
     ],
   };
 }
@@ -139,15 +151,25 @@ export default function App() {
   const syncCleanupRef = useRef<(() => void) | undefined>(undefined);
   const syncTimer = useRef<number | undefined>(undefined);
   const syncFlushActiveRef = useRef<Promise<boolean> | undefined>(undefined);
+  const [syncConflicts, setSyncConflicts] = useState<PlanConflict[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
-  const [syncLeaseHeld, setSyncLeaseHeld] = useState(false);
+  const [currentLease, setCurrentLease] = useState<Lease>();
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [syncEnabled, setSyncEnabled] = useState(() => localStorage.getItem("supermemo-plan-sync-enabled") !== "false");
   const [lastSyncAt, setLastSyncAt] = useState<string>();
   const [remoteExecution, setRemoteExecution] = useState<ExecutionView>();
   const [serverClockOffset, setServerClockOffset] = useState(0);
   const [pendingRemoteStart, setPendingRemoteStart] = useState<Record<string, unknown>>();
+  const [celebration, setCelebration] = useState(0);
+  const starting = useRef(false);
+  useEffect(() => {
+    if (!celebration) return;
+    const timeout = window.setTimeout(() => setCelebration(0), 1900);
+    return () => window.clearTimeout(timeout);
+  }, [celebration]);
   const [dayReviewState, setDayReviewState] = useState<DayReviewState>();
+  const reviewRequest = useRef(0);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [message, setMessage] = useState(recovery.error ?? (recovery.workspace ? "Previous workspace restored" : "Ready"));
   const [showStatusBar] = useState(initialPreferences.showStatusBar);
   const [nowSeconds, setNowSeconds] = useState(() => {
@@ -157,8 +179,10 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const activePlan = plans.find((plan) => plan.id === activeId) ?? plans[0];
-  const activeReadOnly = Boolean(activePlan?.syncVersion !== undefined
-    && (syncStatus === "readonly" || syncStatus === "conflict"));
+  const isReadOnly = useCallback((plan: PlanDocument) => plan.syncVersion !== undefined
+    && (syncStatus === "readonly" || syncConflicts.some(item => item.planId === plan.id && item.scope === plan.syncScope)),
+  [syncStatus, syncConflicts]);
+  const activeReadOnly = activePlan && isReadOnly(activePlan);
   const activeFrozen = Boolean(activePlan?.terminated);
   const canEditActive = !activeReadOnly && !activeFrozen;
   const activeHistory = histories[activeId] ?? emptyHistory;
@@ -189,7 +213,7 @@ export default function App() {
   const delays = useMemo(() => analyzeDelays(schedule?.rows ?? []), [schedule]);
   const totals = useMemo(() => groupTotals(schedule?.rows ?? []), [schedule]);
   const localCurrentRowId = useMemo(
-    () => schedule ? findCurrentRowId(schedule, nowSeconds) : null,
+    () => schedule ? findCurrentRowId(schedule, nowSeconds, mobile ? "allocated" : "until-next") : null,
     [nowSeconds, schedule],
   );
   const derivedRemoteExecution = useMemo(() => {
@@ -274,7 +298,7 @@ export default function App() {
       setMessage("This plan has ended. Edit the day review to record changes.");
       return;
     }
-    if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
+    if (isReadOnly(current)) {
       setMessage("This synced workspace is read-only. Take over editing to make changes.");
       return;
     }
@@ -283,7 +307,7 @@ export default function App() {
     if (undoable) storeHistory(current.id, recordEdit(historiesRef.current[current.id] ?? emptyHistory, current, editGroup.current));
     activePlanRef.current = resolved;
     setPlans((items) => items.map((item) => item.id === current.id ? resolved : item));
-  }, [setPlans, storeHistory, syncStatus]);
+  }, [setPlans, storeHistory, isReadOnly]);
 
   const travelHistory = useCallback((redo: boolean) => {
     commitActiveEditor();
@@ -294,7 +318,7 @@ export default function App() {
       setMessage("This plan has ended. Its activity history cannot be undone here.");
       return;
     }
-    if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
+    if (isReadOnly(current)) {
       setMessage("This synced workspace is read-only. Take over editing to undo or redo.");
       return;
     }
@@ -303,7 +327,7 @@ export default function App() {
     storeHistory(current.id, result.history);
     setPlans((items) => items.map((item) => item.id === current.id ? result.plan : item));
     setMessage(redo ? "Last change redone" : "Last change undone");
-  }, [storeHistory, setPlans, syncStatus]);
+  }, [storeHistory, setPlans, isReadOnly]);
   const undo = useCallback(() => travelHistory(false), [travelHistory]);
   const redo = useCallback(() => travelHistory(true), [travelHistory]);
 
@@ -355,7 +379,7 @@ export default function App() {
     commitActiveEditor();
     const plan = activePlanRef.current;
     if (!plan) return;
-    if (plan.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
+    if (isReadOnly(plan)) {
       setMessage("This synced workspace is read-only. Take over editing to archive it.");
       return;
     }
@@ -371,7 +395,7 @@ export default function App() {
     setActiveId(copy.id);
     setSelectedId(copy.activities[0]?.id ?? null);
     setMessage(`Archived ${savedPlan.sourceName} and created ${copy.name}`);
-  }, [saveDocument, setPlans, setActiveId, syncStatus]);
+  }, [saveDocument, setPlans, setActiveId, isReadOnly]);
 
   const finishClose = useCallback(async () => {
     if (pendingSaves.current.size) {
@@ -465,7 +489,7 @@ export default function App() {
   const reloadConflict = async () => {
     const current = plansRef.current.find((plan) => plan.id === conflictId);
     if (!current?.sourcePath) return;
-    if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
+    if (isReadOnly(current)) {
       setMessage("This synced workspace is read-only. Take over editing before loading the disk version.");
       return;
     }
@@ -498,7 +522,7 @@ export default function App() {
       setMessage("This plan has ended. Its activity history cannot be restored here; edit the day review instead.");
       return;
     }
-    if (current.syncVersion !== undefined && (syncStatus === "readonly" || syncStatus === "conflict")) {
+    if (isReadOnly(current)) {
       setMessage("This synced workspace is read-only. Take over editing before restoring a version.");
       return;
     }
@@ -520,195 +544,272 @@ export default function App() {
     setModal("alarms");
   };
 
-  const mergeRemotePlans = useCallback((remotePlans: PlanDocument[]) => {
-    const resetHistoryIds: string[] = [];
-    let conflicts = 0;
-    setPlans((items) => remotePlans.reduce((next, incoming) => {
-      const index = next.findIndex((item) => item.id === incoming.id);
-      if (index < 0) return [...next, incoming];
-      const current = next[index];
-      const incomingVersion = incoming.syncVersion ?? 0;
-      const currentVersion = current.syncVersion ?? 0;
-      if (incomingVersion < currentVersion) return next;
-      if (incomingVersion === currentVersion) {
-        if (syncFingerprint(current) === syncFingerprint(incoming) && current.syncConfirmed !== incoming.syncConfirmed) {
-          next[index] = { ...current, syncScope: incoming.syncScope, syncConfirmed: incoming.syncConfirmed };
-        }
-        return next;
-      }
-      const locallyChanged = current.syncConfirmed === undefined
-        ? syncFingerprint(current) !== syncFingerprint(incoming)
-        : syncFingerprint(current) !== current.syncConfirmed;
-      if (locallyChanged && syncFingerprint(current) !== syncFingerprint(incoming)) {
-        next.push({ ...current, id: createId(), name: `${current.name} (offline draft)`,
-          sourcePath: undefined, sourceName: undefined, sourceRevision: undefined,
-          syncVersion: undefined, syncScope: undefined, syncConfirmed: undefined });
-        conflicts++;
-      }
-      next[index] = { ...incoming, sourcePath: current.sourcePath, sourceName: current.sourceName, sourceRevision: current.sourceRevision };
-      resetHistoryIds.push(current.id);
-      return next;
-    }, [...items]));
-    if (resetHistoryIds.length) {
-      const next = { ...historiesRef.current };
-      for (const id of resetHistoryIds) next[id] = emptyHistory;
-      historiesRef.current = next;
-      setHistories(next);
+  const refreshConflicts = useCallback(async (client: SyncClient) => {
+    const conflicts = await planConflicts(client.scope);
+    if (syncClientRef.current === client) setSyncConflicts(conflicts);
+    return conflicts;
+  }, []);
+
+  const mergeRemotePlans = useCallback(async (remotePlans: PlanDocument[]) => {
+    const client = syncClientRef.current;
+    if (!client) return;
+    const updates = new Map<string, PlanDocument>();
+    const preserved = new Map<string, PlanDocument>();
+    for (const incoming of remotePlans) {
+      if (incoming.syncScope !== client.scope) continue;
+      updates.set(incoming.id, incoming);
     }
-    setMessage(conflicts
-      ? "The server changed too. Your unsubmitted edits were kept as a separate offline draft."
-      : `Pulled ${remotePlans.length} plan(s) from server.`);
-  }, [setPlans]);
+    if (!updates.size) return;
+    // Recheck the live workspace after each asynchronous save. Typing or another
+    // snapshot can change a plan while IndexedDB is writing a different one.
+    for (;;) {
+      const draft = plansRef.current.find(current => {
+        const incoming = updates.get(current.id);
+        if (!incoming || preserved.get(current.id) === current
+          || (current.syncScope && current.syncScope !== client.scope)
+          || (incoming.syncVersion ?? 0) <= (current.syncVersion ?? 0)) return false;
+        const fingerprint = syncFingerprint(current);
+        return fingerprint !== current.syncConfirmed && fingerprint !== incoming.syncConfirmed;
+      });
+      if (!draft) break;
+      await preservePlanConflict(client.scope, draft.id, draft);
+      if (syncClientRef.current !== client) return;
+      preserved.set(draft.id, draft);
+    }
+    const reset = { ...historiesRef.current };
+    const merged = plansRef.current.map(current => {
+      const incoming = updates.get(current.id);
+      if (!incoming) return current;
+      updates.delete(current.id);
+      if (current.syncScope && current.syncScope !== client.scope) return current;
+      if (current.syncVersion === incoming.syncVersion && !current.syncConfirmed
+        && syncFingerprint(current) === incoming.syncConfirmed) {
+        return { ...current, syncConfirmed: incoming.syncConfirmed };
+      }
+      if ((current.syncVersion ?? 0) >= (incoming.syncVersion ?? 0)) return current;
+      reset[current.id] = emptyHistory;
+      return { ...incoming, sourcePath: current.sourcePath, sourceName: current.sourceName, sourceRevision: current.sourceRevision };
+    });
+    setPlans([...merged, ...updates.values()]);
+    historiesRef.current = reset;
+    setHistories(reset);
+    if (preserved.size) {
+      await refreshConflicts(client);
+      setMessage("Conflicting edits saved. Compare both versions in Sync conflicts.");
+    } else {
+      setMessage(`Pulled ${remotePlans.length} plan(s) from server.`);
+    }
+  }, [refreshConflicts, setPlans]);
+
+  const applyCloudAction = async ({ choice, candidate, head, conflict, revision }: CloudAction) => {
+    const client = syncClientRef.current;
+    if (!client || client !== syncClient || (conflict && conflict.scope !== client.scope)) {
+      throw new Error("Sync connection changed. Reopen this window.");
+    }
+    const id = head.id;
+    if (choice === "copy" || choice === "both") {
+      const copyId = conflict?.requestId ?? createId();
+      const suffix = conflict ? " (offline draft)" : ` (v${revision?.version})`;
+      const draft: PlanDocument = { ...sharedPlan(candidate), id: copyId, name: candidate.name.slice(0, 300 - suffix.length) + suffix };
+      if (conflict?.localActivities) draft.activities = conflict.localActivities;
+      const next = plansRef.current.some(plan => plan.id === copyId) ? plansRef.current : [...plansRef.current, draft];
+      saveWorkspace({ plans: next, activeId: copyId, saved: savedRef.current });
+      setPlans(next);
+      setActiveId(copyId);
+    }
+    if (choice !== "copy") {
+      let result = head;
+      if (choice === "local" || choice === "restore") {
+        if (!client.lease) throw new Error("LEASE_EXPIRED");
+        const pending = await pendingPlanEdits(client.scope);
+        const current = plansRef.current.find(item => item.id === id);
+        if (client !== syncClientRef.current || current?.syncScope !== client.scope
+          || pending.some(item => item.planId === id) || syncFingerprint(current) !== current.syncConfirmed) {
+          throw new Error("Wait for local edits to sync and refresh the comparison.");
+        }
+        if ((current.syncVersion ?? 0) > head.version) throw new Error("VERSION_CONFLICT");
+        result = revision ? await client.restoreHistory(id, revision.id, head.version)
+          : await client.resolveWithLocal(candidate, head.version);
+      } else if (choice === "server") {
+        result = await client.plan(id);
+        if (result.version !== head.version) throw new Error("VERSION_CONFLICT");
+      }
+      if (client !== syncClientRef.current) throw new Error("Sync connection changed. Reopen this window.");
+      await mergeRemotePlans([planFromServer(result, client.scope)]);
+      const localActivities = conflict?.localActivities;
+      if (choice === "local" && localActivities) {
+        setPlans(items => items.map(item => item.id === id && item.syncScope === client.scope && item.syncVersion === result.version
+          ? { ...item, activities: localActivities } : item));
+      }
+    }
+    if (conflict) {
+      persistWorkspace();
+      await dismissPlanConflict(conflict);
+      const remaining = await refreshConflicts(client);
+      if (remaining.length) return;
+    }
+    setModal(null);
+    setMessage(choice === "copy" || choice === "both" ? "Opened a separate local copy."
+      : choice === "server" ? "Kept the server version." : "Saved a new cloud version.");
+  };
 
   const flushPendingSync = useCallback(async (client: SyncClient) => {
-    if (!client.lease) return false;
+    if (syncClientRef.current !== client || !client.lease) return false;
     if (syncFlushActiveRef.current) return syncFlushActiveRef.current;
     const operation = (async () => {
       let failed = false;
       try {
-      const pending = await pendingPlanEdits(client.scope);
-      setPendingSyncCount(pending.length);
-      if (pending.length) setSyncStatus("syncing");
-      for (const item of pending) {
-        if (!client.lease) break;
-        const request = await preparePlanEdit(client.scope, item.planId, client.device.id, client.lease.epoch);
-        if (!request) continue;
-        try {
-          const saved = await client.sendCommit(request);
-          await acknowledgePlanEdit(client.scope, request.requestId, saved);
-          const synchronizedAt = new Date().toISOString();
-          localStorage.setItem(lastSyncKey(client.scope), synchronizedAt); setLastSyncAt(synchronizedAt);
-          const confirmed = planFromServer(saved, client.scope);
-          setPlans(items => items.map(current => {
-            if (current.id !== saved.id) return current;
-            if (syncFingerprint(current) === syncFingerprint(request.plan as PlanDocument)) {
-              return { ...confirmed, sourcePath: current.sourcePath, sourceName: current.sourceName,
-                sourceRevision: current.sourceRevision };
+        const pending = await pendingPlanEdits(client.scope);
+        if (syncClientRef.current !== client) return false;
+        setPendingSyncCount(pending.length);
+        if (pending.length) setSyncStatus("syncing");
+        for (const item of pending) {
+          if (!client.lease || syncClientRef.current !== client) return false;
+          const prepared = await preparePlanEdit(client.scope, item.planId, client.device.id, client.lease.epoch);
+          if (!prepared) continue;
+          if (!client.lease || syncClientRef.current !== client) return false;
+          try {
+            const { request, saved } = await sendQueuedEdit(client, prepared);
+            await acknowledgePlanEdit(client.scope, request.requestId, saved);
+            if (syncClientRef.current !== client) return false;
+            const synchronizedAt = new Date().toISOString();
+            localStorage.setItem(lastSyncKey(client.scope), synchronizedAt); setLastSyncAt(synchronizedAt);
+            const confirmed = planFromServer(saved, client.scope);
+            const sentFingerprint = syncFingerprint(request.plan);
+            setPlans(items => items.map(current => {
+              if (current.id !== saved.id || current.syncScope !== client.scope || (current.syncVersion ?? 0) > saved.version) return current;
+              if (syncFingerprint(current) === sentFingerprint) {
+                return { ...confirmed, activities: current.activities, sourcePath: current.sourcePath,
+                  sourceName: current.sourceName, sourceRevision: current.sourceRevision };
+              }
+              return { ...current, syncVersion: saved.version, syncConfirmed: confirmed.syncConfirmed };
+            }));
+          } catch (error: any) {
+            if (syncClientRef.current !== client) return false;
+            failed = true;
+            const code = error?.body?.error ?? (error instanceof Error ? error.message : String(error));
+            if (code === "LEASE_EXPIRED") {
+              client.lease = undefined;
+              setCurrentLease(undefined);
+              setSyncStatus("readonly");
+            } else if (code === "VERSION_CONFLICT") {
+              const head = await client.plan(item.planId).catch(error => {
+                setMessage(`Could not load the conflicting server version: ${String(error)}`);
+                return undefined;
+              });
+              if (!head) { setSyncStatus("offline"); return false; }
+              const remote = planFromServer(head, client.scope);
+              if (syncClientRef.current !== client) return false;
+              if (remote.syncConfirmed === syncFingerprint(prepared.plan)) {
+                await acknowledgePlanEdit(client.scope, prepared.requestId, head);
+                setPlans(items => items.map(current => current.id === head.id && current.syncScope === client.scope
+                  && (current.syncVersion ?? 0) < head.version
+                  ? { ...current, syncVersion: head.version, syncConfirmed: remote.syncConfirmed } : current));
+              } else {
+                await mergeRemotePlans([remote]);
+                // Recover queued-only drafts, but leave edits based on the new head alone.
+                await preservePlanConflict(client.scope, item.planId, undefined, head.version);
+                await refreshConflicts(client);
+                setMessage("Server version changed. Review saved drafts in Sync conflicts.");
+              }
+              setSyncStatus("online");
+              continue;
+            } else {
+              setSyncStatus("offline");
             }
-            return { ...current, syncVersion: saved.version, syncConfirmed: confirmed.syncConfirmed };
-          }));
-        } catch (error: any) {
-          failed = true;
-          const code = error?.body?.error ?? (error instanceof Error ? error.message : String(error));
-          if (code === "LEASE_EXPIRED") {
-            await resetPlanEditLease(client.scope, item.planId);
-            client.lease = undefined;
-            setSyncLeaseHeld(false);
-            setSyncStatus("readonly");
-          } else if (code === "VERSION_CONFLICT") {
-            await preservePlanConflict(client.scope, item.planId);
-            const remote = planFromServer(await client.plan(item.planId), client.scope);
-            mergeRemotePlans([remote]);
-            setSyncStatus("conflict");
-          } else {
-            setSyncStatus("offline");
+            setMessage(`Sync failed: ${code}`);
+            break;
           }
-          setMessage(`Sync failed: ${code}`);
-          break;
         }
-      }
-      setPendingSyncCount((await pendingPlanEdits(client.scope)).length);
-      if (!failed && client.lease) setSyncStatus("online");
-      return !failed;
+        const remaining = await pendingPlanEdits(client.scope);
+        if (syncClientRef.current !== client || !client.lease) return false;
+        setPendingSyncCount(remaining.length);
+        if (!failed) setSyncStatus(remaining.length ? "syncing" : "online");
+        return !failed;
       } catch (error) {
+        if (syncClientRef.current !== client) return false;
         setSyncStatus("storage-error");
         setMessage(`Sync queue unavailable: ${error instanceof Error ? error.message : String(error)}`);
         return false;
       }
     })();
     syncFlushActiveRef.current = operation;
-    try { await operation; }
+    try { return await operation; }
     finally { if (syncFlushActiveRef.current === operation) syncFlushActiveRef.current = undefined; }
-  }, [mergeRemotePlans, setPlans]);
+  }, [mergeRemotePlans, refreshConflicts, setPlans]);
 
-  const connectSync = useCallback((client: SyncClient, remote: ServerPlan[]) => {
+  const connectSync = useCallback((client: SyncClient) => {
+    const acquired = client.lease;
     syncCleanupRef.current?.();
+    client.lease = acquired;
     syncClientRef.current = client;
     setSyncClient(client);
     setLastSyncAt(localStorage.getItem(lastSyncKey(client.scope)) ?? undefined);
-    setSyncLeaseHeld(Boolean(client.lease));
-    setSyncStatus(client.lease ? "online" : "readonly");
-    mergeRemotePlans(remote.map(plan => planFromServer(plan, client.scope)));
+    setCurrentLease(client.lease);
+    setSyncStatus(client.lease ? "connecting" : "readonly");
     let disposed = false;
-    let stopEvents: (() => void) | undefined;
-    let reconnectTimer: number | undefined;
-    let eventCursor = 0;
-    let eventsOpenedAt = 0;
-    let openingEvents = false;
-    let refreshingSnapshot = false;
-    const refreshSnapshot = async () => {
-      if (disposed || refreshingSnapshot) return;
-      refreshingSnapshot = true;
-      try {
-        const snapshot = await client.snapshot();
-        if (disposed) return;
-        const synchronizedAt = new Date().toISOString();
-        localStorage.setItem(lastSyncKey(client.scope), synchronizedAt); setLastSyncAt(synchronizedAt);
-        eventCursor = snapshot.cursor;
-        mergeRemotePlans(snapshot.plans.map(plan => planFromServer(plan, client.scope)));
-        setRemoteExecution(snapshot.execution);
-        setServerClockOffset(Date.parse(snapshot.execution.serverTime) - Date.now());
-        const ours = snapshot.lease?.deviceId === client.device.id && snapshot.lease.expiresAt > Date.now();
-        if (!ours) { client.lease = undefined; setSyncLeaseHeld(false); setSyncStatus("readonly"); }
-      } catch { if (!disposed) setSyncStatus("offline"); }
-      finally { refreshingSnapshot = false; }
-    };
-    const openEventStream = async (after: number) => {
-      if (disposed || openingEvents) return;
-      openingEvents = true;
-      try {
-        stopEvents?.();
-        stopEvents = await client.openEvents(after, (event: any) => {
-          if (event?.type === "changes") {
-            if (Number.isInteger(event.cursor)) eventCursor = event.cursor;
-            void refreshSnapshot();
-          }
-          if (event?.type === "closed" && !disposed) {
-            setSyncStatus("offline");
-            window.clearTimeout(reconnectTimer);
-            reconnectTimer = window.setTimeout(() => void openEventStream(eventCursor), 1_000);
-          }
-        });
-        eventsOpenedAt = Date.now();
-        if (disposed) stopEvents();
-      } catch {
-        if (!disposed) {
-          setSyncStatus("offline");
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = window.setTimeout(() => void openEventStream(eventCursor), 2_000);
-        }
-      } finally { openingEvents = false; }
-    };
-    void (async () => {
-      try {
-        const snapshot = await client.snapshot();
-        if (disposed) return;
-        const synchronizedAt = new Date().toISOString();
-        localStorage.setItem(lastSyncKey(client.scope), synchronizedAt); setLastSyncAt(synchronizedAt);
-        eventCursor = snapshot.cursor;
-        mergeRemotePlans(snapshot.plans.map(plan => planFromServer(plan, client.scope)));
-        setRemoteExecution(snapshot.execution);
-        setServerClockOffset(Date.parse(snapshot.execution.serverTime) - Date.now());
-        await openEventStream(snapshot.cursor);
-        if (!disposed) void flushPendingSync(client);
-      } catch (error) {
-        if (!disposed) { setSyncStatus("offline"); setMessage(`Sync connection failed: ${String(error)}`); }
-      }
-    })();
+    let firstPull = true;
+    const stop = watchSnapshots(client, async snapshot => {
+      const serverNow = Date.parse(snapshot.execution.serverTime);
+      const ours = snapshot.lease?.deviceId === client.device.id && snapshot.lease.expiresAt > serverNow;
+      const recovered = !client.lease && ours;
+      client.lease = ours ? snapshot.lease! : undefined;
+      setCurrentLease(snapshot.lease ?? undefined);
+      if (firstPull) await refreshConflicts(client);
+      // An echo can arrive before the HTTP acknowledgement. Let the upload
+      // rebase any newer typing before comparing the incoming plan.
+      if (snapshot.plans.length && syncFlushActiveRef.current) await syncFlushActiveRef.current;
+      if (disposed) return;
+      if (snapshot.plans.length) await mergeRemotePlans(snapshot.plans.map(plan => planFromServer(plan, client.scope)));
+      if (disposed) return;
+      setRemoteExecution(snapshot.execution);
+      setServerClockOffset(serverNow - Date.now());
+      const synchronizedAt = new Date().toISOString();
+      localStorage.setItem(lastSyncKey(client.scope), synchronizedAt);
+      setLastSyncAt(synchronizedAt);
+      setSyncStatus(previous => {
+        if (!ours) return "readonly";
+        return previous === "offline" || previous === "connecting" || previous === "readonly" ? "online" : previous;
+      });
+      if (ours && (firstPull || recovered)) void flushPendingSync(client);
+      firstPull = false;
+    }, error => {
+      setSyncStatus(client.lease ? "offline" : "readonly");
+      setMessage(`Sync interrupted. Retrying: ${String(error)}`);
+    });
     const interval = window.setInterval(() => {
-      if (syncClientRef.current !== client || !client.lease) return;
-      void client.renew().then(() => {
-        setSyncLeaseHeld(true); setSyncStatus("online"); void flushPendingSync(client);
-        if (Date.now() - eventsOpenedAt > 10 * 60_000) void openEventStream(eventCursor);
-      }).catch((error) => {
-        client.lease = undefined; setSyncLeaseHeld(false);
-        setSyncStatus(String(error).includes("LEASE") ? "readonly" : "offline");
+      if (disposed || !client.lease) return;
+      const epoch = client.lease.epoch;
+      void client.renew().then(lease => {
+        if (disposed || client.lease?.epoch !== epoch) return;
+        setCurrentLease(lease);
+        void flushPendingSync(client);
+      }).catch(error => {
+        if (disposed || client.lease?.epoch !== epoch) return;
+        if (String(error).includes("LEASE_EXPIRED")) {
+          client.lease = undefined;
+          setCurrentLease(undefined);
+          setSyncStatus("readonly");
+        } else {
+          setSyncStatus("offline");
+        }
       });
     }, 20_000);
-    const cleanup = () => { disposed = true; window.clearInterval(interval); window.clearTimeout(reconnectTimer); stopEvents?.(); if (syncClientRef.current === client) { syncClientRef.current = undefined; setSyncClient(undefined); setSyncLeaseHeld(false); setSyncStatus("offline"); } };
+    const cleanup = () => {
+      disposed = true;
+      window.clearInterval(interval);
+      stop();
+      client.lease = undefined;
+      syncFlushActiveRef.current = undefined;
+      syncClientRef.current = undefined;
+      setSyncClient(undefined);
+      setSyncConflicts([]);
+      setCurrentLease(undefined);
+      setSyncStatus("offline");
+    };
     syncCleanupRef.current = cleanup;
     return cleanup;
-  }, [flushPendingSync, mergeRemotePlans]);
+  }, [flushPendingSync, mergeRemotePlans, refreshConflicts]);
 
   const disconnectSync = useCallback(() => {
     syncCleanupRef.current?.();
@@ -726,7 +827,7 @@ export default function App() {
   }, [disconnectSync]);
 
   useEffect(() => {
-    if (!syncEnabled || !isTauriRuntime()) return;
+    if (!syncEnabled || !(isTauriRuntime() || vault)) return;
     const url = localStorage.getItem("supermemo-plan-sync-url");
     const username = localStorage.getItem("supermemo-plan-sync-username");
     if (!url || !username) return;
@@ -735,10 +836,9 @@ export default function App() {
       const client = new SyncClient(url);
       try {
         if (!await client.resume(username) || disposed) return;
-        const remote = await client.plans();
         try { await client.acquire(false); }
         catch (error) { if (!String(error).includes("LEASE_HELD")) throw error; }
-        if (!disposed) connectSync(client, remote);
+        if (!disposed) connectSync(client);
       } catch (error) {
         if (!disposed) { setSyncStatus("offline"); setMessage(`Automatic sync reconnect failed: ${String(error)}`); }
       }
@@ -751,6 +851,7 @@ export default function App() {
     const persist = async () => {
       try {
         for (const plan of plansRef.current) {
+          if (disposed) return;
           if (!plan.syncScope || plan.syncVersion === undefined || syncFingerprint(plan) === plan.syncConfirmed) continue;
           await queuePlanEdit(plan.syncScope, plan);
         }
@@ -772,36 +873,74 @@ export default function App() {
 
   useEffect(() => () => syncCleanupRef.current?.(), []);
 
+  const confirmedExecutionPlan = useCallback(async (client: SyncClient, planId: string) => {
+    // An earlier background flush may already have read an empty queue before this edit.
+    const active = syncFlushActiveRef.current;
+    if (active && !await active) throw new Error("Previous changes are still pending. Try again after sync.");
+    const plan = plansRef.current.find(item => item.id === planId);
+    if (client !== syncClientRef.current || !client.lease || plan?.syncScope !== client.scope) {
+      throw new Error("LEASE_EXPIRED");
+    }
+    if (syncFingerprint(plan) !== plan.syncConfirmed) await queuePlanEdit(client.scope, plan);
+    const uploaded = await flushPendingSync(client);
+    if (!uploaded || (await pendingPlanEdits(client.scope)).length) {
+      throw new Error("The latest plan changes are not confirmed by the server.");
+    }
+    const execution = await client.execution();
+    const current = plansRef.current.find(item => item.id === planId);
+    if (client !== syncClientRef.current || !client.lease || current?.syncScope !== client.scope
+      || current.syncVersion === undefined || syncFingerprint(current) !== current.syncConfirmed) {
+      throw new Error("The latest plan changes are not confirmed by the server.");
+    }
+    return { plan: current, baseVersion: current.syncVersion, execution };
+  }, [flushPendingSync]);
+
   const runRemoteStart = useCallback(async (body: Record<string, unknown>) => {
     const client = syncClientRef.current;
     if (!client?.lease) throw new Error("LEASE_EXPIRED");
+    // Delay any duration edit until after the user has confirmed a plan switch.
+    if (mobile && typeof body.activityId === "string") {
+      const current = activePlanRef.current;
+      if (!current || current.id !== body.planId || current.syncScope !== client.scope ||
+          current.syncVersion !== body.baseVersion || current.terminated || isReadOnly(current)) {
+        throw new Error("VERSION_CONFLICT");
+      }
+      const prepared = withStartDuration(current, body.activityId);
+      if (prepared !== current) {
+        // Check the server's scheduling rules before publishing the duration.
+        beginExecution(sharedPlan(prepared), body.activityId, String(body.planDate), String(body.timezone),
+          Date.now() + serverClockOffset);
+        replaceActive(prepared);
+        const confirmed = await confirmedExecutionPlan(client, current.id);
+        body = {...body, baseVersion:confirmed.baseVersion};
+      }
+    }
     const result = await client.start(body);
-    mergeRemotePlans([planFromServer(result.plan, client.scope)]);
+    await mergeRemotePlans([planFromServer(result.plan, client.scope)]);
     setRemoteExecution(result.execution);
     setServerClockOffset(Date.parse(result.execution.serverTime) - Date.now());
     setPendingRemoteStart(undefined);
     setMessage("Execution started on sync server.");
-  }, [mergeRemotePlans]);
+    if (mobile && body.planId === activePlanRef.current?.id) setCelebration(n => n + 1);
+  }, [confirmedExecutionPlan, isReadOnly, mergeRemotePlans, replaceActive, serverClockOffset]);
 
-  const beginSelected = useCallback(() => {
-    if (!selectedId || !activePlan) return;
+  const beginById = useCallback((activityId: string | null) => {
+    if (!activityId || !activePlan || (mobile && starting.current)) return;
     if (activePlan.terminated) {
       setMessage("This plan has ended. Edit the day review before starting a new day.");
       return;
     }
     const client = syncClientRef.current;
-    if (client?.lease && activePlan.syncVersion !== undefined) {
+    if (client?.lease && activePlan.syncScope === client.scope && activePlan.syncVersion !== undefined) {
+      starting.current = true;
       void (async () => {
-        if (syncFingerprint(activePlan) !== activePlan.syncConfirmed) await queuePlanEdit(client.scope, activePlan);
-        if (!await flushPendingSync(client)) throw new Error("The latest plan changes are not confirmed by the server.");
-        const plan = plansRef.current.find(item => item.id === activePlan.id)!;
-        const execution = await client.execution();
+        const { plan, baseVersion, execution } = await confirmedExecutionPlan(client, activePlan.id);
         const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
         const dateParts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: timezone,
           year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(execution.serverTime)).map(part => [part.type, part.value]));
         const planDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
-        const body = { planId: plan.id, activityId: selectedId, planDate,
-          timezone, baseVersion: plan.syncVersion,
+        const body = { planId: plan.id, activityId, planDate,
+          timezone, baseVersion,
           executionVersion: execution.session?.version ?? 0, replaceSessionId: null };
         if (execution.session?.status === "running" && execution.session.planId !== plan.id) {
           setPendingRemoteStart({ ...body, replaceSessionId: execution.session.id });
@@ -809,11 +948,32 @@ export default function App() {
         }
         await runRemoteStart(body);
       })()
-        .catch((error) => setMessage(`Remote start failed: ${error instanceof Error ? error.message : String(error)}`));
+        .catch((error) => setMessage(`Remote start failed: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => { starting.current = false; });
       return;
     }
-    replaceActive((plan) => beginActivity(plan, selectedId));
-  }, [activePlan, flushPendingSync, replaceActive, runRemoteStart, selectedId]);
+    if (!mobile) {
+      replaceActive(plan => beginActivity(plan, activityId));
+      return;
+    }
+    if (!canEditActive || activePlanRef.current?.id !== activePlan.id) return;
+    const prepared = withStartDuration(activePlan, activityId);
+    const next = beginActivity(prepared, activityId);
+    const now = new Date();
+    const seconds = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+    const result = computeSchedule(next);
+    const task = result.rows.find(item => item.id === activityId);
+    if (!task || findCurrentRowId(result, seconds, "allocated") !== activityId) {
+      setMessage(tr("Cannot start now. Check the plan hours and fixed start times.", "当前无法开始，请检查可用时长和固定开始时间。"));
+      return;
+    }
+    replaceActive(next);
+    setSelectedId(activityId);
+    setNowSeconds(seconds);
+    setMessage(tr("Started · ", "已开始 · ") + task.title + (prepared !== activePlan
+      ? tr(" · Duration set to 30 min", " · 已补为 30 分钟") : ""));
+    setCelebration(n => n + 1);
+  }, [activePlan, canEditActive, confirmedExecutionPlan, replaceActive, runRemoteStart]);
 
   const localDateAndTimezone = useCallback((at: Date) => {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -828,6 +988,13 @@ export default function App() {
     const plan = activePlanRef.current;
     if (!plan || plan.archived) return;
     const client = syncClientRef.current;
+    const request = ++reviewRequest.current;
+    if (mobile) setPreviewFailed(false);
+    const failed = (error: unknown) => {
+      if (mobile && request !== reviewRequest.current) return;
+      if (mobile) setPreviewFailed(true);
+      setMessage(`Could not open day review: ${error instanceof Error ? error.message : String(error)}`);
+    };
 
     // A saved review is opened directly so that explanations remain editable
     // after the activity table has been frozen.
@@ -837,21 +1004,18 @@ export default function App() {
         endedPlan: plan,
         review: plan.dayReview,
         existing: true,
-        remote: client?.lease && plan.syncVersion !== undefined
+        remote: client?.lease && plan.syncScope === client.scope && plan.syncVersion !== undefined
           ? { baseVersion: plan.syncVersion, editOnly: true }
           : undefined,
       });
-      setModal("day-review");
+      if (!mobile) setModal("day-review");
       return;
     }
 
-    if (client?.lease && plan.syncVersion !== undefined) {
+    if (client?.lease && plan.syncScope === client.scope && plan.syncVersion !== undefined) {
       void (async () => {
-        if (syncFingerprint(plan) !== plan.syncConfirmed) await queuePlanEdit(client.scope, plan);
-        if (!await flushPendingSync(client)) throw new Error("The latest plan changes are not confirmed by the server.");
-        const currentPlan = plansRef.current.find(item => item.id === plan.id);
-        if (currentPlan?.syncVersion === undefined) throw new Error("PLAN_NOT_AVAILABLE");
-        const execution = await client.execution();
+        const { plan: currentPlan, baseVersion, execution } = await confirmedExecutionPlan(client, plan.id);
+        if (mobile && (request !== reviewRequest.current || activePlanRef.current?.id !== plan.id)) return;
         setRemoteExecution(execution);
         setServerClockOffset(Date.parse(execution.serverTime) - Date.now());
         const session = execution.session;
@@ -867,9 +1031,9 @@ export default function App() {
           endedAt: execution.serverTime, sessionId: session.id,
         }, currentPlan.dayReview);
         setDayReviewState({ planId: currentPlan.id, endedPlan, review,
-          remote: { sessionId: session.id, executionVersion: session.version, baseVersion: currentPlan.syncVersion } });
-        setModal("day-review");
-      })().catch(error => setMessage(`Could not open day review: ${error instanceof Error ? error.message : String(error)}`));
+          remote: { sessionId: session.id, executionVersion: session.version, baseVersion } });
+        if (!mobile) setModal("day-review");
+      })().catch(failed);
       return;
     }
 
@@ -879,18 +1043,18 @@ export default function App() {
       const context = localDateAndTimezone(endedAt);
       const review = buildDayReview(plan, endedPlan, { ...context, endedAt: endedAt.toISOString() }, plan.dayReview);
       setDayReviewState({ planId: plan.id, endedPlan, review });
-      setModal("day-review");
+      if (!mobile) setModal("day-review");
     } catch (error) {
-      setMessage(`Could not open day review: ${error instanceof Error ? error.message : String(error)}`);
+      failed(error);
     }
-  }, [flushPendingSync, localDateAndTimezone]);
+  }, [confirmedExecutionPlan, localDateAndTimezone]);
 
   const submitDayReview = useCallback(async (review: DayReview) => {
     const state = dayReviewState;
     if (!state) return;
+    const client = syncClientRef.current;
+    let finalized = { ...state.endedPlan, terminated: true, dayReview: review };
     try {
-      const client = syncClientRef.current;
-      let finalized = { ...state.endedPlan, terminated: true, dayReview: review };
 
       // End the server execution first. The response is retained in local state
       // before the text file is written, making a failed disk write retryable.
@@ -909,7 +1073,7 @@ export default function App() {
         const confirmed = planFromServer(result.plan, client.scope);
         finalized = { ...confirmed, sourcePath: localBinding?.sourcePath, sourceName: localBinding?.sourceName,
           sourceRevision: localBinding?.sourceRevision, dayReview: review, terminated: true };
-        mergeRemotePlans([confirmed]);
+        await mergeRemotePlans([confirmed]);
         setRemoteExecution(result.execution);
         setServerClockOffset(Date.parse(result.execution.serverTime) - Date.now());
         setDayReviewState({ planId: finalized.id, endedPlan: finalized, review, existing: state.existing });
@@ -920,11 +1084,11 @@ export default function App() {
         const saved = await client.commit(finalized, state.remote.baseVersion);
         finalized = { ...planFromServer(saved, client.scope), sourcePath: current.sourcePath,
           sourceName: current.sourceName, sourceRevision: current.sourceRevision, dayReview: review, terminated: true };
-        mergeRemotePlans([finalized]);
+        await mergeRemotePlans([finalized]);
         setDayReviewState({ planId: finalized.id, endedPlan: finalized, review, existing: true });
       }
 
-      const savedPlan = await saveDocument(finalized);
+      const savedPlan = mobile ? finalized : await saveDocument(finalized);
       if (!savedPlan) {
         // Keep the dialog open so a failed local write can be retried without
         // losing the review snapshot or ending the execution again.
@@ -943,9 +1107,22 @@ export default function App() {
       setModal(null);
       setMessage(`Day review saved for ${persisted.name}`);
     } catch (error) {
+      if (state.remote && client && client === syncClientRef.current && error instanceof Error
+        && ["VERSION_CONFLICT", "EXECUTION_VERSION_CONFLICT", "LEASE_EXPIRED"].includes(error.message)) {
+        try {
+          await preservePlanConflict(client.scope, state.planId, finalized);
+          await refreshConflicts(client);
+          setDayReviewState(undefined);
+          setModal("sync-conflicts");
+          setMessage("Review saved as a conflicting draft. Compare it with the server version.");
+        } catch (storageError) {
+          setMessage(`Could not preserve the review. Keep this window open: ${String(storageError)}`);
+        }
+        return;
+      }
       setMessage(`Day review save failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [dayReviewState, markSaved, mergeRemotePlans, saveDocument, setPlans, storeHistory]);
+  }, [dayReviewState, markSaved, mergeRemotePlans, refreshConflicts, saveDocument, setPlans, storeHistory]);
 
   const openPlans = useCallback(async () => {
     try {
@@ -1063,13 +1240,27 @@ export default function App() {
   const canEndDay = activePlan.archived ? false
     : activePlan.terminated ? !activeReadOnly
       : activePlan.syncVersion !== undefined
-        ? Boolean(syncLeaseHeld && remoteExecution?.session?.planId === activePlan.id)
+        ? Boolean(!activeReadOnly && syncClient?.lease && activePlan.syncScope === syncClient.scope && remoteExecution?.session?.planId === activePlan.id)
         : canEditActive;
 
   return (
-    <main className="app-shell" onFocusCapture={(event) => {
+    <main className={mobile ? "phone-shell" : "app-shell"} onFocusCapture={(event) => {
       if (event.target instanceof HTMLInputElement) editGroup.current = createId();
     }} onBlur={(event) => { if (event.target instanceof HTMLInputElement) editGroup.current = undefined; }}>
+      {mobile ? <MobilePlanner key={activePlan.id} plan={activePlan} plans={plans} schedule={schedule}
+        now={nowSeconds} preview={dayReviewState?.planId === activePlan.id ? dayReviewState.review : undefined}
+        saveReview={submitDayReview} previewFailed={previewFailed}
+        clearPreview={() => { reviewRequest.current++; setDayReviewState(undefined); setPreviewFailed(false); }}
+        current={currentRowId} select={setSelectedId} celebration={celebration}
+        session={remoteExecution?.session ?? undefined} clockOffset={serverClockOffset}
+        switchPlan={setActiveId} change={replaceActive} editable={Boolean(canEditActive)}
+        create={() => { const plan = newPlan(); setPlans(items => [...items, plan]); setActiveId(plan.id); }}
+        undo={activeHistory.past.length ? undo : undefined} redo={activeHistory.future.length ? redo : undefined}
+        begin={beginById} review={canEndDay ? openDayReview : undefined}
+        history={syncClient && activePlan.syncScope === syncClient.scope ? () => setModal("cloud-history") : undefined}
+        sync={() => setModal("sync")} status={syncStatus} pending={pendingSyncCount}
+        conflictCount={syncConflicts.length} conflicts={() => setModal("sync-conflicts")} message={message}
+      /> : <>
       <header
         className="window-titlebar"
         data-tauri-drag-region
@@ -1169,7 +1360,7 @@ export default function App() {
               setMenuOpen((open) => !open);
             }}
             onSave={() => void savePlan()}
-            onBegin={beginSelected}
+            onBegin={() => beginById(selectedId)}
             onExport={() => void exportHtml()}
             onDelays={() => setModal("delays")}
             onEdit={focusSelectedActivity}
@@ -1186,7 +1377,7 @@ export default function App() {
           <button type="button" className="undo-button extra-tool" title="Redo" disabled={!canEditActive || !activeHistory.future.length} onClick={redo}>
             <Redo2 size={14} aria-hidden="true" />
           </button>
-          <button type="button" className={`undo-button extra-tool${syncStatus === "online" ? " is-active" : ""}`} title={`Sync server (${syncStatus})`} onClick={() => setModal("sync")}>
+          <button type="button" className={`undo-button extra-tool${syncConflicts.length ? " has-conflicts" : syncStatus === "online" ? " is-active" : ""}`} title={`Sync server (${syncConflicts.length ? "conflict" : syncStatus})`} onClick={() => setModal("sync")}>
             <Cloud size={14} aria-hidden="true" />
           </button>
           <button type="button" className={`undo-button extra-tool${alarmSettings.enabled ? " is-active" : ""}`} title="Task alarms" aria-pressed={alarmSettings.enabled} onClick={openAlarms}>
@@ -1215,6 +1406,8 @@ export default function App() {
               onReset={() => replaceActive((plan) => resetPlan(plan, schedule.rows))}
               onHistory={() => { commitActiveEditor(); setModal("history"); }}
               canHistory={Boolean(activePlan.sourcePath) && isTauriRuntime()}
+              onCloudHistory={() => { commitActiveEditor(); setModal("cloud-history"); }}
+              canCloudHistory={Boolean(syncClient && activePlan.syncScope === syncClient.scope && activePlan.syncVersion)}
               canExportAnalysis={Boolean(activePlan.dayReview)}
               canEndDay={canEndDay}
               endDayLabel={activePlan.terminated && activePlan.dayReview ? "Edit day review" : "End day review"}
@@ -1253,10 +1446,13 @@ export default function App() {
           </span>
           <span>{activePlan.activities.length} activities</span>
           <span>{desiredMinutes} planned / {allocatedMinutes} allocated min</span>
-          {pendingSyncCount ? <span>{pendingSyncCount} pending sync</span> : null}
+          {syncConflicts.length ? <button className="conflict-link" onClick={() => setModal("sync-conflicts")}>
+            Sync conflicts ({syncConflicts.length})
+          </button> : pendingSyncCount ? <span>{pendingSyncCount} pending sync</span> : null}
         </footer>
       ) : null}
 
+      </>}
       <input
         ref={fileInput}
         className="hidden-file-input"
@@ -1289,8 +1485,12 @@ export default function App() {
         const plan = plans.find((item) => item.id === next.planId);
         setAlarmSettings(next.planId !== alarmSettings.planId && plan ? { ...next, date: alarmDate(plan) } : next);
       }} onClose={() => setModal(null)} /> : null}
+      {syncClient && (modal === "cloud-history" || modal === "sync-conflicts") && <CloudVersionsDialog
+        client={syncClient} plan={modal === "cloud-history" ? activePlan : undefined} conflicts={syncConflicts}
+        onApply={applyCloudAction} onClose={() => setModal(null)} />}
       {modal === "sync" ? <SyncDialog plans={plans} pendingCount={pendingSyncCount} status={syncStatus}
-        enabled={syncEnabled} lastSyncAt={lastSyncAt} connectedClient={syncClient} onImport={mergeRemotePlans}
+        conflictCount={syncConflicts.length} onConflicts={() => setModal("sync-conflicts")}
+        enabled={syncEnabled} lastSyncAt={lastSyncAt} connectedClient={syncClient} currentLease={currentLease} serverClockOffset={serverClockOffset} onImport={mergeRemotePlans}
         onClient={connectSync} onDisconnect={disconnectSync} onEnabled={changeSyncEnabled} onClose={() => setModal(null)} /> : null}
       {closeDialogOpen && !conflictId ? (
         <Dialog title="Unsaved plans" onClose={() => { if (!closing) setCloseDialogOpen(false); }} actions={<>
@@ -1312,9 +1512,9 @@ export default function App() {
         onClose={() => { setDayReviewState(undefined); setModal(null); }}
         onSubmit={submitDayReview}
       /> : null}
-      {pendingRemoteStart ? <ConfirmDialog title="End current execution?"
-        message="Another plan is currently running. End it and start the selected task in this plan?"
-        confirmLabel="End and start"
+      {pendingRemoteStart ? <ConfirmDialog title={tr("End current execution?", "结束当前日程？")}
+        message={tr("Another plan is currently running. End it and start the selected task in this plan?", "另一份日程正在执行。结束它并开始当前所选任务？")}
+        confirmLabel={tr("End and start","结束并开始")}
         onClose={() => setPendingRemoteStart(undefined)}
         onConfirm={() => { void runRemoteStart(pendingRemoteStart).catch(error => setMessage(`Remote start failed: ${String(error)}`)); }} /> : null}
     </main>

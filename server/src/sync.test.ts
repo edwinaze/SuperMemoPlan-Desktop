@@ -39,6 +39,61 @@ function plan(): SyncedPlan {
     ] };
 }
 
+test("incremental snapshots include the latest changed plans and current writer, with full fallback", t => {
+  const f = fixture(t);
+  const writer = lease(f.store, f.actor);
+  const save = (document: SyncedPlan, baseVersion: number) => f.store.commit(f.actor, {
+    plan: document, baseVersion, deviceId: f.actor.deviceId, leaseEpoch: writer.epoch, requestId: randomUUID(),
+  });
+  const first = plan();
+  save(first, 0);
+  save(plan(), 0);
+  const initial = f.store.snapshot(f.user.id);
+  assert.equal(initial.plans.length, 2);
+  save({ ...first, name: "intermediate" }, 1);
+  const latest = save({ ...first, name: "latest" }, 2);
+  const delta = f.store.snapshot(f.user.id, initial.cursor);
+  assert.deepEqual(delta.plans, [latest]);
+  const second = f.store.addDevice(f.user.id, "second");
+  const taken = lease(f.store, { sub: f.user.id, deviceId: second.id }, true);
+  const handoff = f.store.snapshot(f.user.id, delta.cursor);
+  assert.deepEqual(handoff.plans, []);
+  assert.equal(handoff.lease?.epoch, taken.epoch);
+  assert.equal(handoff.lease?.deviceId, second.id);
+  assert.ok(handoff.cursor > delta.cursor);
+  assert.equal(f.store.snapshot(f.user.id, handoff.cursor + 1).plans.length, 2);
+  f.store.db.prepare("DELETE FROM changes WHERE cursor < ?").run(handoff.cursor);
+  assert.equal(f.store.snapshot(f.user.id, initial.cursor).plans.length, 2);
+  assert.equal(f.store.snapshot(f.user.id, 0).plans.length, 2);
+  assert.equal(f.store.changes(f.user.id, 0).reset, true);
+});
+
+test("restoring the oldest of 30 revisions survives eviction, restart and retry", t => {
+  const f = fixture(t);
+  const writer = lease(f.store, f.actor);
+  const document = plan();
+  const auth = { deviceId: f.actor.deviceId, leaseEpoch: writer.epoch };
+  for (let version = 1; version <= 31; version++) {
+    f.store.commit(f.actor, { ...auth, plan: { ...document, name: `Day ${version}` },
+      requestId: randomUUID(), baseVersion: version - 1 });
+  }
+  const history = () => f.store.history(f.user.id, document.id);
+  const oldest = String(history()[29].id);
+  const cursor = f.store.snapshot(f.user.id).cursor;
+  const input = { ...auth, requestId: randomUUID(), baseVersion: 31 };
+  const restored = f.store.restoreHistory(f.actor, document.id, oldest, input);
+  assert.equal(restored.version, 32);
+  assert.equal(restored.name, "Day 1");
+  assert.deepEqual(f.store.snapshot(f.user.id, cursor).plans, [restored]);
+  f.reopen();
+  assert.equal(f.store.historyBody(f.user.id, document.id, oldest), undefined);
+  assert.deepEqual(f.store.restoreHistory(f.actor, document.id, oldest, input), restored);
+  assert.throws(() => f.store.restoreHistory(f.actor, document.id, oldest, {
+    ...input, requestId: randomUUID(), baseVersion: 32,
+  }), /NOT_FOUND/);
+  assert.deepEqual(history().map(entry => entry.version), Array.from({ length: 30 }, (_, i) => 31 - i));
+});
+
 test("takeover increments the epoch and immediately rejects the former writer", t => {
   const f = fixture(t);
   const firstLease = lease(f.store, f.actor);
@@ -117,10 +172,14 @@ test("starting another plan requires an explicit session replacement and ends th
     leaseEpoch: writer.epoch, requestId: randomUUID() };
   assert.throws(() => f.store.start(f.actor, { ...replacement, replaceSessionId: null }),
     { message: "EXECUTION_ALREADY_RUNNING" });
+  const before = f.store.cursor(f.user.id);
   const started = f.store.start(f.actor, { ...replacement, replaceSessionId: running.execution.session!.id,
     requestId: randomUUID() });
   assert.equal(started.execution.session?.planId, second.id);
   assert.equal(f.store.plan(f.user.id, first.id)?.terminated, true);
+  const delta = f.store.snapshot(f.user.id, before);
+  assert.deepEqual(new Set(delta.plans.map(item => item.id)), new Set([first.id, second.id]));
+  assert.equal(delta.execution.session?.id, started.execution.session?.id);
 });
 
 test("end-day saves the review and terminates the session atomically and idempotently", t => {
@@ -152,6 +211,10 @@ test("end-day saves the review and terminates the session atomically and idempot
   assert.equal(first.execution.session?.status, "terminated");
   assert.equal(f.store.plan(f.user.id, document.id)?.version, 3);
   assert.equal(f.store.history(f.user.id, document.id).length, 2);
+  const beforeEnd = f.store.history(f.user.id, document.id)[0];
+  assert.throws(() => f.store.restoreHistory(f.actor, document.id, String(beforeEnd.id), {
+    baseVersion: 3, deviceId: f.actor.deviceId, leaseEpoch: writer.epoch, requestId: randomUUID(),
+  }), { message: "PLAN_TERMINATED" });
   f.reopen();
   assert.equal(f.store.plan(f.user.id, document.id)?.dayReview?.summary, "Stopped for the day.");
   assert.equal(f.store.execution(f.user.id).session?.status, "terminated");

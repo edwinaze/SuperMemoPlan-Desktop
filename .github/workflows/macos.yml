@@ -1,0 +1,50 @@
+name: Package macOS
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  universal:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: |
+          npm install -g pnpm@11.25.0
+          pnpm install --frozen-lockfile
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          # Use crates.io directly on the hosted runner.
+          mv .cargo/config.toml "$RUNNER_TEMP/local-cargo-config.toml"
+      - name: Build and verify a universal app
+        run: |
+          pnpm tauri build --target universal-apple-darwin --bundles app
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/SuperMemo Plan Desktop.app"
+          bin="$app/Contents/MacOS/supermemo-plan-desktop"
+          lipo -verify_arch x86_64 arm64 "$bin"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          version=$(node -p "require('./package.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
+          mkdir image
+          ditto "$app" "image/SuperMemo Plan Desktop.app"
+          ln -s /Applications image/Applications
+          dmg="SuperMemoPlan-$version-macOS-universal.dmg"
+          hdiutil create -volname "SuperMemo Plan" -srcfolder image -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+          shasum -a 256 "$dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-universal
+          path: "*.dmg"
+          if-no-files-found: error
+          retention-days: 7

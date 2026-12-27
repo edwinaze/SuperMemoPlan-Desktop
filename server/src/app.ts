@@ -5,7 +5,7 @@ import argon2 from "argon2";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { Store, type Actor } from "./db.js";
-import { commitSchema, endDaySchema, executionSchema, terminateSchema, leaseRequestSchema } from "../../src/domain/syncModel.js";
+import { commitSchema, endDaySchema, executionSchema, terminateSchema, leaseRequestSchema, writeSchema } from "../../src/domain/syncModel.js";
 
 export async function createApp(store: Store, secret: string, logger: FastifyServerOptions["logger"] = false) {
   if (secret.length < 32) throw new Error("JWT_SECRET_TOO_SHORT");
@@ -62,12 +62,17 @@ export async function createApp(store: Store, secret: string, logger: FastifySer
   app.post("/v1/auth/logout", { preHandler: authenticate }, req => { const a = actor(req); store.revokeDevice(a.sub, a.deviceId); return { ok: true }; });
   app.get("/v1/devices", { preHandler: authenticate }, req => store.devices(actor(req).sub));
   app.delete<{ Params: { id: string } }>("/v1/devices/:id", { preHandler: authenticate }, req => { store.revokeDevice(actor(req).sub, req.params.id); return { ok: true }; });
-  app.get("/v1/snapshot", { preHandler: authenticate }, req => store.snapshot(actor(req).sub));
+  app.get("/v1/snapshot", { preHandler: authenticate }, req => {
+    const { after } = z.object({ after: z.string().regex(/^\d+$/).transform(Number).pipe(z.int()).optional() }).parse(req.query);
+    return store.snapshot(actor(req).sub, after);
+  });
   app.get("/v1/plans", { preHandler: authenticate }, req => ({ plans: store.plans(actor(req).sub) }));
   app.get<{ Params: { id: string } }>("/v1/plans/:id", { preHandler: authenticate }, req => { const plan = store.plan(actor(req).sub, req.params.id); if (!plan) throw new Error("NOT_FOUND"); return plan; });
   app.post<{ Params: { id: string } }>("/v1/plans/:id/commit", { preHandler: authenticate }, req => { const body = commitSchema.parse(req.body); if (body.plan.id !== req.params.id) throw new Error("INVALID_REQUEST"); const result = store.commit(actor(req), body); app.log.info({ deviceId: actor(req).deviceId, operation: "commit", version: result.version }, "write accepted"); return result; });
   app.get<{ Params: { id: string } }>("/v1/plans/:id/history", { preHandler: authenticate }, req => store.history(actor(req).sub, req.params.id));
   app.get<{ Params: { id: string; versionId: string } }>("/v1/plans/:id/history/:versionId", { preHandler: authenticate }, req => { const result = store.historyBody(actor(req).sub, req.params.id, req.params.versionId); if (!result) throw new Error("NOT_FOUND"); return result; });
+  app.post<{ Params: { id: string; versionId: string } }>("/v1/plans/:id/history/:versionId/restore",
+    { preHandler: authenticate }, req => store.restoreHistory(actor(req), req.params.id, req.params.versionId, writeSchema.parse(req.body)));
   app.get("/v1/lease", { preHandler: authenticate }, req => store.lease(actor(req).sub));
   for (const action of ["acquire", "renew", "release"] as const) app.post(`/v1/lease/${action}`, { preHandler: authenticate }, req => store.leaseCommand(actor(req), action, leaseRequestSchema.parse(req.body)));
   app.get("/v1/execution", { preHandler: authenticate }, req => store.execution(actor(req).sub));

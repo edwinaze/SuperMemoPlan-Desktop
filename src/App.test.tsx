@@ -1,4 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import "fake-indexeddb/auto";
+import { SyncClient, planFromServer } from "./platform/sync";
+import { pendingPlanEdits, planConflicts } from "./platform/syncStore";
+import { sharedPlan, type ExecutionView } from "./domain/syncModel";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import type { PlanDocument } from "./domain/types";
@@ -47,7 +51,262 @@ beforeEach(() => {
   vi.mocked(saveText).mockResolvedValue({ path: "D:/chosen/b.txt", name: "b.txt", revision: "rev-b" });
   vi.mocked(saveDefaultPlanText).mockResolvedValue({ path: "D:/plans/new.txt", name: "new.txt", revision: "rev-new" });
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+function cloudFixture(dirty = false, readonly = false) {
+  const account = crypto.randomUUID();
+  const url = "http://localhost:8787";
+  const scope = JSON.stringify([url, account]);
+  const serverTime = new Date().toISOString();
+  const old = { ...sharedPlan(fixture()), version: 1, updatedAt: serverTime };
+  const head = { ...old, version: 2, activities: old.activities.map(row => ({ ...row, title: row.title + " online" })) };
+  const local = { ...fixture(), ...planFromServer(old, scope) };
+  if (dirty) local.activities[0].title = "Offline task";
+  saveWorkspace({ plans: [local], activeId: local.id, saved: {} });
+  localStorage.setItem("supermemo-plan-sync-url", url);
+  localStorage.setItem("supermemo-plan-sync-username", "test");
+  const api = SyncClient.prototype;
+  const lease = { deviceId: readonly ? "other" : "desktop", epoch: 4, expiresAt: Date.now() + 60_000 };
+  vi.spyOn(api, "resume").mockImplementation(async function (this: SyncClient) {
+    this.accountId = account;
+    this.device = { id: "desktop", name: "Desktop" };
+    return true;
+  });
+  vi.spyOn(api, "acquire").mockImplementation(async function (this: SyncClient) {
+    if (readonly) throw new Error("LEASE_HELD");
+    this.lease = lease;
+    return lease;
+  });
+  const initial = { plans: [head], lease, cursor: 2,
+    execution: { session: null, serverTime, endsAt: null, conflicts: [], currentActivityId: null } };
+  const snapshot = vi.spyOn(api, "snapshot").mockResolvedValue(initial);
+  const events = vi.spyOn(api, "openEvents").mockResolvedValue(vi.fn());
+  vi.spyOn(api, "plan").mockResolvedValue(head);
+  vi.spyOn(api, "history").mockResolvedValue([{ id: "previous", version: 1, savedAt: serverTime }]);
+  vi.spyOn(api, "historyBody").mockResolvedValue(old);
+  const restore = vi.spyOn(api, "restoreHistory").mockResolvedValue({ ...old, version: 3 });
+  const publish = vi.spyOn(api, "resolveWithLocal").mockResolvedValue({ ...sharedPlan(local), version: 3, updatedAt: serverTime });
+  const automatic = vi.spyOn(api, "sendCommit").mockRejectedValue(new Error("Unexpected automatic upload"));
+  return { scope, publish, restore, automatic, snapshot, events, initial, head };
+}
+
+it("keeps later typing when a push echoes a commit before its acknowledgement", async () => {
+  const f = cloudFixture();
+  let resolve!: (saved: typeof f.head) => void;
+  f.automatic.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  render(<App />);
+  await screen.findByTitle("Sync server (online)");
+  fireEvent.change(screen.getByLabelText("Activity 1"), { target: { value: "First edit" } });
+  await waitFor(() => expect(f.automatic).toHaveBeenCalledTimes(1), { timeout: 2500 });
+  const saved = { ...f.automatic.mock.calls[0][0].plan, version: 3, updatedAt: f.head.updatedAt };
+  fireEvent.change(screen.getByLabelText("Activity 1"), { target: { value: "Later edit" } });
+  f.snapshot.mockResolvedValueOnce({ ...f.initial, plans: [saved], cursor: 3 });
+  await act(async () => { f.events.mock.calls[0][1]({ type: "changes", cursor: 3 }); });
+  await act(async () => { resolve(saved); });
+  await waitFor(() => expect(loadWorkspace().workspace?.plans[0].syncVersion).toBe(3));
+  expect(screen.getByLabelText("Activity 1")).toHaveValue("Later edit");
+  expect(await planConflicts(f.scope)).toEqual([]);
+  expect((await pendingPlanEdits(f.scope))[0].baseVersion).toBe(3);
+});
+
+it("moves an upload rejected for a stale version into conflicts and filters the comparison", async () => {
+  const f = cloudFixture();
+  f.automatic.mockRejectedValueOnce(new Error("VERSION_CONFLICT"));
+  vi.mocked(SyncClient.prototype.plan).mockResolvedValue({ ...f.head, version: 3, name: "Renamed elsewhere" });
+  render(<App />);
+  await screen.findByTitle("Sync server (online)");
+  fireEvent.change(screen.getByLabelText("Activity 1"), { target: { value: "My unconfirmed task" } });
+  fireEvent.click(await screen.findByText("Sync conflicts (1)", {}, { timeout: 2500 }));
+  await screen.findByText("Server v3");
+  expect(screen.getByText("Duration")).toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText(/Show differences only/));
+  expect(screen.queryByText("Duration")).toBeNull();
+  expect(screen.getByText(/My unconfirmed task/)).toBeInTheDocument();
+  expect(await pendingPlanEdits(f.scope)).toEqual([]);
+  expect(await planConflicts(f.scope)).toHaveLength(1);
+});
+
+it("preserves the day review locally if the execution changed while writing notes", async () => {
+  const f = cloudFixture();
+  const serverTime = "2026-09-08T08:30:00.000Z";
+  const execution: ExecutionView = { ...f.initial.execution, serverTime,
+    session: { id: "session", planId: f.head.id, planDate: "2026-09-08", timezone: "UTC",
+      version: 1, startedAt: "2026-09-08T08:00:00.000Z", status: "running" } };
+  f.snapshot.mockResolvedValue({ ...f.initial, execution, lease: { ...f.initial.lease, expiresAt: Date.parse(serverTime) + 60000 } });
+  vi.spyOn(SyncClient.prototype, "execution").mockResolvedValue(execution);
+  vi.spyOn(SyncClient.prototype, "endDay").mockRejectedValue(new Error("EXECUTION_VERSION_CONFLICT"));
+  render(<App />);
+  await screen.findByTitle("Sync server (online)");
+  chooseMenu("End day review");
+  fireEvent.click(await screen.findByRole("button", { name: "Continue to notes" }));
+  fireEvent.change(screen.getByLabelText("Day summary"), { target: { value: "Notes worth saving" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save review" }));
+  await screen.findByRole("dialog", { name: "Sync conflicts" });
+  await screen.findByText("Notes worth saving");
+  expect(screen.getByRole("button", { name: "Keep local" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Keep both" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const [server, copy] = loadWorkspace().workspace!.plans;
+  expect(server.terminated).toBe(false);
+  expect(copy.dayReview?.summary).toBe("Notes worth saving");
+  expect(copy.syncScope).toBeUndefined();
+  expect(writeExistingText).not.toHaveBeenCalled();
+});
+
+it("allows a read-only plan with no file binding to open cloud history as an independent local copy", async () => {
+  const f = cloudFixture(false, true);
+  const local = loadWorkspace().workspace!;
+  local.plans[0].sourcePath = undefined;
+  saveWorkspace(local);
+  render(<App />);
+  await waitFor(() => expect(screen.getByLabelText("Activity 1")).toHaveValue("First online"));
+  chooseMenu("Cloud history");
+  await screen.findByText("History v1");
+  expect(screen.getByRole("button", { name: "Restore version" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Open as local copy" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const [original, copy] = loadWorkspace().workspace!.plans;
+  expect(original.syncVersion).toBe(2);
+  expect(copy.name).toBe("Day A (v1)");
+  expect(copy.syncVersion).toBeUndefined();
+  expect(copy.sourcePath).toBeUndefined();
+  expect(f.restore).not.toHaveBeenCalled();
+});
+
+it("keeps a conflicting draft across reconnect and allows both copies without a lease", async () => {
+  const f = cloudFixture(true, true);
+  const view = render(<App />);
+  await screen.findByText("Sync conflicts (1)");
+  expect(await pendingPlanEdits(f.scope)).toHaveLength(0);
+  await waitFor(() => expect(loadWorkspace().workspace?.plans[0].syncVersion).toBe(2));
+  view.unmount();
+  render(<App />);
+  fireEvent.click(await screen.findByText("Sync conflicts (1)"));
+  await screen.findByText(/Offline task/);
+  expect(screen.getByRole("button", { name: "Keep local" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Keep both" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const workspace = loadWorkspace().workspace!;
+  expect(workspace.plans).toHaveLength(2);
+  expect(workspace.plans[0].activities[0].title).toBe("First online");
+  expect(workspace.plans[1].activities[0].title).toBe("Offline task");
+  expect(workspace.plans[1].sourcePath).toBeUndefined();
+  expect(workspace.plans[1].syncScope).toBeUndefined();
+  expect(await planConflicts(f.scope)).toHaveLength(0);
+  expect(f.automatic).not.toHaveBeenCalled();
+  expect(f.publish).not.toHaveBeenCalled();
+});
+
+it("protects the local draft after a stale comparison and commits against the reviewed server version", async () => {
+  const f = cloudFixture(true);
+  f.publish.mockRejectedValueOnce(new Error("VERSION_CONFLICT"));
+  render(<App />);
+  fireEvent.click(await screen.findByText("Sync conflicts (1)"));
+  await screen.findByText(/Offline task/);
+  const publish = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Keep local" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm keep local" }));
+  };
+  publish();
+  await screen.findByText(/Refresh and compare again/);
+  expect(await planConflicts(f.scope)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText(/Offline task/);
+  publish();
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(f.publish).toHaveBeenCalledWith(expect.objectContaining({ id: "day-a" }), 2);
+  expect(await planConflicts(f.scope)).toHaveLength(0);
+  expect(screen.getByLabelText("Activity 1")).toHaveValue("Offline task");
+  expect(loadWorkspace().workspace?.plans[0]).toMatchObject({ syncVersion: 3, sourcePath: "D:/plans/a.txt" });
+  expect(f.automatic).not.toHaveBeenCalled();
+});
+
+it("keeps the server version only after confirmation and leaves the local file alone", async () => {
+  const f = cloudFixture(true);
+  render(<App />);
+  fireEvent.click(await screen.findByText("Sync conflicts (1)"));
+  await screen.findByText(/Offline task/);
+  fireEvent.click(screen.getByRole("button", { name: "Keep server" }));
+  expect(await planConflicts(f.scope)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm keep server" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(await planConflicts(f.scope)).toHaveLength(0);
+  expect(loadWorkspace().workspace?.plans).toHaveLength(1);
+  expect(screen.getByLabelText("Activity 1")).toHaveValue("First online");
+  expect(writeExistingText).not.toHaveBeenCalled();
+});
+
+it("previews cloud history and restores as a new version without overwriting the bound text file", async () => {
+  const f = cloudFixture();
+  render(<App />);
+  await screen.findByTitle("Sync server (online)");
+  chooseMenu("Cloud history");
+  await screen.findByText("History v1");
+  expect(screen.getByText("Server v2")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Restore version" }));
+  expect(f.restore).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Confirm restore version" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(f.restore).toHaveBeenCalledWith("day-a", "previous", 2);
+  expect(screen.getByLabelText("Activity 1")).toHaveValue("First");
+  await waitFor(() => expect(loadWorkspace().workspace?.plans[0]).toMatchObject({
+    syncVersion: 3, sourceRevision: "rev-a", sourcePath: "D:/plans/a.txt",
+  }));
+  expect(writeExistingText).not.toHaveBeenCalled();
+  expect(f.automatic).not.toHaveBeenCalled();
+});
+
+it("confirms an edit before remote Begin and saves the review against the resulting session", async () => {
+  const serverTime = "2026-09-08T08:10:00.000Z";
+  const lease = { deviceId: "desktop", epoch: 4, expiresAt: Date.parse(serverTime) + 60_000 };
+  const plan = { ...sharedPlan(fixture()), version: 1, updatedAt: serverTime };
+  const idle: ExecutionView = { session: null, serverTime, endsAt: null, conflicts: [], currentActivityId: null };
+  const running: ExecutionView = { ...idle, session: { id: "session", planId: plan.id, planDate: "2026-09-08",
+    timezone: "UTC", version: 1, startedAt: serverTime, status: "running" } };
+  const api = SyncClient.prototype;
+  vi.spyOn(api, "resume").mockImplementation(async function (this: SyncClient) {
+    this.accountId = "account";
+    this.device = { id: "desktop", name: "Desktop" };
+    return true;
+  });
+  vi.spyOn(api, "acquire").mockImplementation(async function (this: SyncClient) {
+    this.lease = lease;
+    return lease;
+  });
+  vi.spyOn(api, "snapshot").mockResolvedValue({ plans: [plan], lease, execution: idle, cursor: 1 });
+  vi.spyOn(api, "openEvents").mockResolvedValue(vi.fn());
+  vi.spyOn(api, "execution").mockResolvedValueOnce(idle).mockResolvedValue(running);
+  const commit = vi.spyOn(api, "sendCommit").mockImplementation(async request =>
+    ({ ...request.plan, version: 2, updatedAt: serverTime }));
+  const start = vi.spyOn(api, "start").mockImplementation(async () =>
+    ({ plan: { ...commit.mock.calls[0][0].plan, version: 3, updatedAt: serverTime }, execution: running }));
+  const endDay = vi.spyOn(api, "endDay").mockImplementation(async body => ({
+    plan: { ...commit.mock.calls[0][0].plan, version: 4, updatedAt: serverTime, terminated: true,
+      dayReview: body.review as PlanDocument["dayReview"] },
+    execution: { ...running, session: { ...running.session!, status: "terminated", version: 2 } },
+  }));
+  localStorage.setItem("supermemo-plan-sync-url", "http://localhost:8787");
+  localStorage.setItem("supermemo-plan-sync-username", "test");
+  render(<App />);
+  await screen.findByTitle("Sync server (online)");
+  await waitFor(() => expect(loadWorkspace().workspace?.plans[0].syncVersion).toBe(1));
+  fireEvent.change(screen.getByLabelText("Activity 1"), { target: { value: "Edited" } });
+  fireEvent.click(screen.getByTitle("Begin"));
+  await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({ baseVersion: 2, planId: plan.id })));
+  expect(commit).toHaveBeenCalledTimes(1);
+  expect(commit.mock.calls[0][0].plan.activities[0].title).toBe("Edited");
+  chooseMenu("End day review");
+  expect(await screen.findByRole("dialog", { name: "End day review" })).toBeInTheDocument();
+  expect(screen.getByLabelText("Include Edited")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Continue to notes" }));
+  fireEvent.change(screen.getByLabelText("Day summary"), { target: { value: "Remote review" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save review" }));
+  await waitFor(() => expect(writeExistingText).toHaveBeenCalledTimes(1));
+  expect(endDay).toHaveBeenCalledWith(expect.objectContaining({
+    sessionId: "session", executionVersion: 1, baseVersion: 3, review: expect.objectContaining({ summary: "Remote review" }),
+  }));
+  await waitFor(() => expect(loadWorkspace().workspace?.plans[0]).toMatchObject({ syncVersion: 4, terminated: true }));
+});
 
 describe("protected editing and alarms", () => {
   it("keeps undo and redo separate across plans and groups one field edit", () => {
@@ -94,8 +353,8 @@ describe("protected editing and alarms", () => {
     await screen.findByRole("dialog", { name: "File changed outside this window" });
     fireEvent.click(screen.getByRole("button", { name: "Load disk version" }));
     await waitFor(() => expect(screen.getByLabelText("Activity 1")).toHaveValue("External"));
+    await waitFor(() => expect(loadWorkspace().workspace?.plans).toHaveLength(2));
     const plans = loadWorkspace().workspace!.plans;
-    expect(plans).toHaveLength(2);
     expect(plans[1].name).toBe("Day A (draft)");
     expect(plans[1].activities[0].title).toBe("Mine");
     expect(plans[1].sourcePath).toBeUndefined();

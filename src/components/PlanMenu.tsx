@@ -33,6 +33,8 @@ interface PlanMenuProps {
   onReset: () => void;
   onHistory: () => void;
   canHistory: boolean;
+  onCloudHistory: () => void;
+  canCloudHistory: boolean;
   canExportAnalysis: boolean;
   canEndDay: boolean;
   endDayLabel: string;
@@ -51,6 +53,7 @@ export function PlanMenu(props: PlanMenuProps) {
         <MenuItem label="Open" icon={<FolderOpen />} onClick={invoke(props.onOpen)} />
         <MenuItem label="Save as" icon={<SaveAll />} onClick={invoke(props.onSaveAs)} />
         <MenuItem label="Version history" icon={<History />} onClick={invoke(props.onHistory)} disabled={!props.canHistory} />
+        <MenuItem label="Cloud history" icon={<History />} onClick={invoke(props.onCloudHistory)} disabled={!props.canCloudHistory} />
         <MenuItem label="Export Markdown" icon={<FileText />} onClick={invoke(props.onExportMarkdown)} />
         <MenuItem label="Export analysis HTML" icon={<BarChart3 />} onClick={invoke(props.onExportAnalysisHtml)} disabled={!props.canExportAnalysis} />
         <MenuItem label="Export analysis Markdown" icon={<FileText />} onClick={invoke(props.onExportAnalysisMarkdown)} disabled={!props.canExportAnalysis} />

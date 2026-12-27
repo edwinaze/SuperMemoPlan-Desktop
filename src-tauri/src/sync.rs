@@ -2,10 +2,48 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, net::IpAddr, sync::Mutex, time::Duration};
-use tauri::ipc::Channel;
+use tauri::{ipc::Channel, Manager};
 
 #[derive(Default)]
 pub struct Connections(Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>);
+
+// Optional local trust is scoped to one HTTPS origin, including its port.
+// Neither the endpoint nor the certificate is part of the distributed app.
+fn custom_issuer(
+    directory: &std::path::Path,
+    url: &reqwest::Url,
+) -> Result<Option<Vec<u8>>, String> {
+    if url.scheme() != "https" {
+        return Ok(None);
+    }
+    let bytes = match std::fs::read(directory.join("sync-ca.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Cannot read sync-ca.json".into()),
+    };
+    #[derive(serde::Deserialize)]
+    struct Trust {
+        origin: String,
+        pem: String,
+    }
+    let trust: Trust = serde_json::from_slice(&bytes).map_err(|_| "Invalid sync-ca.json")?;
+    if trust.origin != url.origin().ascii_serialization() {
+        return Ok(None);
+    }
+    Ok(Some(trust.pem.into_bytes()))
+}
+
+fn event_tls(issuer: Option<&[u8]>) -> Result<Option<tokio_tungstenite::Connector>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let Some(pem) = issuer else { return Ok(None) };
+    let mut roots = rustls::RootCertStore::empty();
+    let cert = CertificateDer::from_pem_slice(pem).map_err(|_| "Invalid sync issuer")?;
+    roots.add(cert).map_err(|_| "Invalid sync issuer")?;
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Some(tokio_tungstenite::Connector::Rustls(config.into())))
+}
 
 fn base_url(base: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(base).map_err(|_| "Invalid server address")?;
@@ -30,20 +68,43 @@ fn base_url(base: &str) -> Result<reqwest::Url, String> {
 
 #[tauri::command]
 pub async fn sync_request(
+    app: tauri::AppHandle,
     base: String,
     path: String,
     method: String,
     token: Option<String>,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    base_url(&base)?;
+    let config = app
+        .path()
+        .app_config_dir()
+        .map_err(|_| "Config unavailable")?;
+    request(&config, base, path, method, token, body).await
+}
+
+async fn request(
+    config: &std::path::Path,
+    base: String,
+    path: String,
+    method: String,
+    token: Option<String>,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let url = base_url(&base)?;
     if !(path == "/health" || path.starts_with("/v1/"))
         || path.contains("..")
         || path.contains('\\')
     {
         return Err("Invalid API path".into());
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder();
+    if let Some(pem) = custom_issuer(config, &url)? {
+        let issuer = reqwest::Certificate::from_pem(&pem).map_err(|_| "Invalid sync issuer")?;
+        builder = builder
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(issuer);
+    }
+    let client = builder
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
@@ -78,6 +139,7 @@ pub async fn sync_request(
 
 #[tauri::command]
 pub async fn sync_events(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Connections>,
     id: String,
     base: String,
@@ -86,12 +148,18 @@ pub async fn sync_events(
     channel: Channel<Value>,
 ) -> Result<(), String> {
     let mut url = base_url(&base)?;
+    let config = app
+        .path()
+        .app_config_dir()
+        .map_err(|_| "Config unavailable")?;
+    let pem = custom_issuer(&config, &url)?;
+    let connector = event_tls(pem.as_deref())?;
     url.set_path(&format!("{}/v1/events", url.path().trim_end_matches('/')));
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme).map_err(|_| "Invalid scheme")?;
     let (mut stream, _) = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio_tungstenite::connect_async(url.as_str()),
+        tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, false, connector),
     )
     .await
     .map_err(|_| "WebSocket timeout")?
@@ -186,6 +254,62 @@ fn credential(scope: &str, action: &str, value: Option<&str>) -> Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a locally configured HTTPS test endpoint"]
+    fn live_sync_transport() {
+        tauri::async_runtime::block_on(async {
+            let base = std::env::var("SYNC_TEST_URL").unwrap();
+            let config = std::path::PathBuf::from(std::env::var_os("SYNC_TEST_CONFIG").unwrap());
+            let response = request(
+                &config,
+                base.clone(),
+                "/health".into(),
+                "GET".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["status"], 200);
+            assert_eq!(response["body"]["ok"], true);
+            let mut url = base_url(&base).unwrap();
+            let pem = custom_issuer(&config, &url).unwrap();
+            let connector = event_tls(pem.as_deref()).unwrap();
+            url.set_scheme("wss").unwrap();
+            url.set_path(&format!("{}/v1/events", url.path().trim_end_matches('/')));
+            let (mut socket, response) = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio_tungstenite::connect_async_tls_with_config(
+                    url.as_str(),
+                    None,
+                    false,
+                    connector,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 101);
+            socket.close(None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn sync_issuer_has_one_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let lookup = |url| custom_issuer(dir.path(), &base_url(url).unwrap()).unwrap();
+        assert!(lookup("https://sync.example").is_none());
+        std::fs::write(
+            dir.path().join("sync-ca.json"),
+            r#"{"origin":"https://sync.example:8443","pem":"test"}"#,
+        )
+        .unwrap();
+        assert_eq!(lookup("https://sync.example:8443/api").unwrap(), b"test");
+        assert!(lookup("https://sync.example").is_none());
+        assert!(lookup("https://other.example:8443").is_none());
+        assert!(lookup("http://127.0.0.1:8787").is_none());
+    }
+
     #[test]
     fn server_url_rules() {
         assert!(base_url("https://my-server.example/sync").is_ok());

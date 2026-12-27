@@ -1,18 +1,19 @@
 FROM node:24-bookworm-slim AS build
-WORKDIR /app/server
+# Shared domain files in /app/src also resolve dependencies and ESM mode from /app.
+WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 COPY server/package.json server/pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --frozen-lockfile
-COPY server/tsconfig.json ./
-COPY server/src ./src
-COPY src ../src
-RUN pnpm build
+COPY server/tsconfig.json ./server/
+COPY server/src ./server/src
+COPY src/domain ./src/domain
+RUN pnpm exec tsc -p server/tsconfig.json
 
 FROM node:24-bookworm-slim
 WORKDIR /app/server
 ENV NODE_ENV=production SYNC_DATA_DIR=/data HOST=0.0.0.0 PORT=8787
-COPY --from=build /app/server/package.json ./
-COPY --from=build /app/server/node_modules ./node_modules
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/server/dist ./dist
 VOLUME ["/data"]
 EXPOSE 8787

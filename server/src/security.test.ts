@@ -33,6 +33,67 @@ async function fixture(t: TestContext, capture?: Writable) {
   return { store, app, user, password, username, login, credentials, headers, actor };
 }
 
+test("a second signed-in device can catch up over HTTP after a writer commits", async t => {
+  const f = await fixture(t);
+  const reader = (await f.login()).json();
+  const headers = { authorization: `Bearer ${reader.accessToken}` };
+  const snapshot = (suffix = "") => f.app.inject({ method: "GET", url: "/v1/snapshot" + suffix, headers });
+  assert.equal((await f.app.inject({ method: "GET", url: "/v1/snapshot?after=0" })).statusCode, 401);
+  for (const invalid of ["-1", "1.5", "", "9007199254740992"]) {
+    assert.equal((await snapshot("?after=" + invalid)).statusCode, 400);
+  }
+  const deviceId = f.actor.deviceId;
+  const acquired = await f.app.inject({ method: "POST", url: "/v1/lease/acquire", headers: f.headers,
+    payload: { deviceId, leaseEpoch: 0, requestId: randomUUID() } });
+  assert.equal(acquired.statusCode, 200);
+  const initial = (await snapshot()).json();
+  assert.equal(initial.lease.deviceId, deviceId);
+  const id = randomUUID();
+  const saved = await f.app.inject({ method: "POST", url: `/v1/plans/${id}/commit`, headers: f.headers,
+    payload: { deviceId, leaseEpoch: acquired.json().epoch, requestId: randomUUID(), baseVersion: 0,
+      plan: { id, name: "Published", hours: 1, activities: [] } } });
+  assert.equal(saved.statusCode, 200);
+  const update = (await snapshot("?after=" + initial.cursor)).json();
+  assert.deepEqual(update.plans, [saved.json()]);
+  assert.ok(update.cursor > initial.cursor);
+  assert.deepEqual((await snapshot("?after=" + update.cursor)).json().plans, []);
+  assert.deepEqual((await snapshot()).json().plans, [saved.json()]);
+});
+
+test("cloud history preview and restore enforce plan identity, writer and version over HTTP", async t => {
+  const f = await fixture(t);
+  const deviceId = f.actor.deviceId;
+  const { epoch } = f.store.leaseCommand(f.actor, "acquire", { deviceId, leaseEpoch: 0, takeover: false, requestId: randomUUID() });
+  const id = randomUUID();
+  const plan = { id, name: "First", hours: 1, archived: false, terminated: false, activities: [] };
+  for (const [baseVersion, name] of ["First", "Second"].entries()) {
+    f.store.commit(f.actor, { deviceId, leaseEpoch: epoch, requestId: randomUUID(), baseVersion, plan: { ...plan, name } });
+  }
+  const history = `/v1/plans/${id}/history`;
+  const list = await f.app.inject({ method: "GET", url: history, headers: f.headers });
+  const entry = list.json()[0];
+  assert.equal(entry.version, 1);
+  const versionUrl = `${history}/${entry.id}`;
+  const preview = await f.app.inject({ method: "GET", url: versionUrl, headers: f.headers });
+  assert.equal(preview.json().name, "First");
+  const url = versionUrl + "/restore";
+  const payload = { deviceId, requestId: randomUUID(), leaseEpoch: epoch, baseVersion: 2 };
+  const restore = (body = payload, target = url) => f.app.inject({ method: "POST", url: target, payload: body, headers: f.headers });
+  assert.equal((await f.app.inject({ method: "POST", url, payload })).statusCode, 401);
+  assert.equal((await restore(payload, url.replace(id, randomUUID()))).statusCode, 404);
+  assert.equal((await restore({ ...payload, leaseEpoch: 0 })).json().error, "LEASE_EXPIRED");
+  assert.equal((await restore({ ...payload, baseVersion: 1 })).json().error, "VERSION_CONFLICT");
+  const result = await restore();
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.json().version, 3);
+  assert.equal(result.json().name, "First");
+  assert.deepEqual((await restore()).json(), result.json());
+  assert.equal((await restore(payload, url.replace(entry.id, randomUUID()))).json().error, "REQUEST_ID_REUSED");
+  const versions = f.store.history(f.user.id, id);
+  assert.deepEqual(versions.map(item => item.version), [2, 1]);
+  assert.equal(f.store.historyBody(f.user.id, id, String(versions[0].id)).name, "Second");
+});
+
 test("password reset rejects the old password and revokes every access/refresh token and lease without deleting plans", async t => {
   const f = await fixture(t);
   const second = (await f.login()).json();

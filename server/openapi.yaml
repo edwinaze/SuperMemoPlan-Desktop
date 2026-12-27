@@ -60,10 +60,17 @@ paths:
         '200': { $ref: '#/components/responses/Ok' }
   /v1/snapshot:
     get:
+      parameters:
+        - in: query
+          name: after
+          description: Return the latest version of each plan changed since this cursor. Omit for all plans. An expired or future cursor returns all plans. Lease and execution are always included.
+          schema: { type: integer, minimum: 0 }
       responses:
         '200':
-          description: Consistent plans, lease, execution and change cursor snapshot.
+          description: Merge plans by ID, then advance to the returned cursor. Missing plans do not imply deletion.
           content: { application/json: { schema: { $ref: '#/components/schemas/Snapshot' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
   /v1/plans:
     get:
       responses:
@@ -107,6 +114,20 @@ paths:
       responses:
         '200': { description: Historical plan body, content: { application/json: { schema: { $ref: '#/components/schemas/ServerPlan' } } } }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/plans/{id}/history/{versionId}/restore:
+    post:
+      description: Restore a retained revision as a new version under the current writer lease. The previous head enters history.
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { in: path, name: versionId, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/WriteBase' } } }
+      responses:
+        '200': { description: New head, content: { application/json: { schema: { $ref: '#/components/schemas/ServerPlan' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/lease:
     get:
       responses:

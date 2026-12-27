@@ -1,6 +1,6 @@
 import { sharedPlan, syncFingerprint, type ServerPlan, type SyncedPlan } from "../domain/syncModel";
 import type { PlanDocument } from "../domain/types";
-import type { CommitRequest } from "./sync";
+import type { CommitRequest, SyncClient } from "./sync";
 
 const DATABASE = "supermemo-plan-sync-v1";
 const VERSION = 1;
@@ -18,6 +18,11 @@ export interface PendingPlanEdit {
   deviceId?: string;
   leaseEpoch?: number;
   createdAt: number;
+}
+
+export interface PlanConflict extends PendingPlanEdit {
+  // Only the local copy keeps legacy activity metadata. Uploads use sharedPlan.
+  localActivities?: PlanDocument["activities"];
 }
 
 interface CachedPlan {
@@ -135,25 +140,76 @@ export async function acknowledgePlanEdit(scope: string, sentRequestId: string, 
   });
 }
 
-export async function resetPlanEditLease(scope: string, planId: string): Promise<void> {
+export async function resetPlanEditLease(scope: string, planId: string, requestId: string): Promise<void> {
   return withDatabase(async db => {
     const transaction = db.transaction(PENDING, "readwrite");
     const store = transaction.objectStore(PENDING);
     const pending = await requestResult(store.get(keyFor(scope, planId))) as PendingPlanEdit | undefined;
-    if (pending) store.put({ ...pending, requestId: crypto.randomUUID(), deviceId: undefined, leaseEpoch: undefined });
+    if (pending?.requestId === requestId) {
+      store.put({ ...pending, requestId: crypto.randomUUID(), deviceId: undefined, leaseEpoch: undefined });
+    }
     await transactionDone(transaction);
   });
 }
 
-export async function preservePlanConflict(scope: string, planId: string): Promise<void> {
+export async function sendQueuedEdit(client: SyncClient, request: CommitRequest) {
+  // Replay the original ID first. A lost response may already be recorded on the server.
+  try {
+    return { request, saved: await client.sendCommit(request) };
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "LEASE_EXPIRED") throw error;
+    await resetPlanEditLease(client.scope, request.plan.id, request.requestId);
+    const lease = client.lease;
+    if (!lease || request.leaseEpoch === lease.epoch) throw error;
+    const retry = await preparePlanEdit(client.scope, request.plan.id, client.device.id, lease.epoch);
+    if (!retry || client.lease?.epoch !== lease.epoch) throw error;
+    return { request: retry, saved: await client.sendCommit(retry) };
+  }
+}
+
+export async function planConflicts(scope: string): Promise<PlanConflict[]> {
+  return withDatabase(async db => {
+    const transaction = db.transaction(CONFLICTS, "readonly");
+    const all = await requestResult(transaction.objectStore(CONFLICTS).getAll()) as PlanConflict[];
+    return all.filter(item => item.scope === scope).sort((a, b) => b.createdAt - a.createdAt);
+  });
+}
+
+/** Preserve the displayed draft even when a push beats the debounced upload. */
+export async function preservePlanConflict(scope: string, planId: string, local?: PlanDocument, beforeVersion?: number) {
   return withDatabase(async db => {
     const key = keyFor(scope, planId);
     const transaction = db.transaction([PENDING, CONFLICTS], "readwrite");
-    const pending = await requestResult(transaction.objectStore(PENDING).get(key)) as PendingPlanEdit | undefined;
-    if (pending) {
-      transaction.objectStore(CONFLICTS).put({ ...pending, key: `${key}\u0000${pending.requestId}` });
-      transaction.objectStore(PENDING).delete(key);
+    const queue = transaction.objectStore(PENDING);
+    const conflicts = transaction.objectStore(CONFLICTS);
+    const pending = await requestResult(queue.get(key)) as PendingPlanEdit | undefined;
+    if (!local && pending && beforeVersion !== undefined && pending.baseVersion >= beforeVersion) {
+      await transactionDone(transaction);
+      return;
     }
+    const draft = local ? sharedPlan(local) : pending?.plan;
+    if (draft) {
+      const baseVersion = local?.syncVersion ?? pending?.baseVersion ?? 0;
+      const range = IDBKeyRange.bound(`${key}\u0000`, `${key}\u0000\uffff`);
+      const existing = await requestResult(conflicts.getAll(range)) as PlanConflict[];
+      const duplicate = existing.some(item => item.scope === scope && item.planId === planId
+        && item.baseVersion === baseVersion && syncFingerprint(item.plan) === syncFingerprint(draft));
+      if (!duplicate) {
+        const requestId = crypto.randomUUID();
+        const legacy = local?.activities.some(row => row.baseline || row.rawLegacyPayload);
+        conflicts.put({ key: `${key}\u0000${requestId}`, scope, planId, plan: draft, baseVersion,
+          localActivities: legacy ? local?.activities : undefined, requestId, createdAt: Date.now() } satisfies PlanConflict);
+      }
+      if (pending && pending.baseVersion <= baseVersion) queue.delete(key);
+    }
+    await transactionDone(transaction);
+  });
+}
+
+export async function dismissPlanConflict(conflict: PlanConflict) {
+  return withDatabase(async db => {
+    const transaction = db.transaction(CONFLICTS, "readwrite");
+    transaction.objectStore(CONFLICTS).delete(conflict.key);
     await transactionDone(transaction);
   });
 }

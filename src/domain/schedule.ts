@@ -129,7 +129,8 @@ export function computeSchedule(plan: PlanDocument): ScheduleResult {
   return { startSeconds, endSeconds, rows, conflicts };
 }
 
-export function findCurrentRowId(schedule: ScheduleResult, secondsOfDay: number): string | null {
+export function findCurrentRowId(schedule: ScheduleResult, secondsOfDay: number,
+  interval: "until-next" | "allocated" = "until-next"): string | null {
   if (!schedule.rows.length) return null;
   let current = secondsOfDay;
   while (current < schedule.startSeconds) current += 24 * 3600;
@@ -138,7 +139,8 @@ export function findCurrentRowId(schedule: ScheduleResult, secondsOfDay: number)
   for (let index = 0; index < schedule.rows.length; index += 1) {
     const row = schedule.rows[index];
     const nextStart = schedule.rows[index + 1]?.startSeconds ?? schedule.endSeconds;
-    if (current >= row.startSeconds && current < nextStart) return row.id;
+    const end = interval === "allocated" ? Math.min(nextStart, row.startSeconds + row.actLenSeconds) : nextStart;
+    if (current >= row.startSeconds && current < end) return row.id;
   }
   return null;
 }

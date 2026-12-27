@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
+import { tr } from "../platform/mobileLanguage";
 import type { Activity, ComputedActivity } from "../domain/types";
 
 interface DialogProps {
   title: string;
+  wide?: boolean;
   onClose: () => void;
   children: ReactNode;
   actions?: ReactNode;
 }
 
-export function Dialog({ title, onClose, children, actions }: DialogProps) {
+export function Dialog({ title, wide, onClose, children, actions }: DialogProps) {
   const container = useRef<HTMLElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -39,10 +41,10 @@ export function Dialog({ title, onClose, children, actions }: DialogProps) {
   }, []);
   return (
     <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <section ref={container} className="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <section ref={container} className={wide ? "dialog dialog-wide" : "dialog"} role="dialog" aria-modal="true" aria-labelledby="dialog-title">
         <header>
           <h2 id="dialog-title">{title}</h2>
-          <button type="button" className="icon-button" onClick={onClose} title="Close"><X size={16} /></button>
+          <button type="button" className="icon-button" onClick={onClose} title={tr("Close","关闭")}><X size={16} /></button>
         </header>
         <div className="dialog-content">{children}</div>
         {actions ? <footer>{actions}</footer> : null}

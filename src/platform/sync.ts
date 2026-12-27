@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./files";
+import { vault } from "./mobile";
 import type { PlanDocument } from "../domain/types";
 import { sharedPlan, selfHostedCapabilities, syncFingerprint, type ServerPlan, type WriterLease, type Snapshot, type ExecutionView } from "../domain/syncModel";
 export type { ServerPlan } from "../domain/syncModel";
@@ -51,16 +52,19 @@ export class SyncClient {
   async health() { return this.raw<{ ok: boolean; schema: number }>("/health"); }
   private async accept(result: Credentials) {
     this.token = result.accessToken; this.refreshToken = result.refreshToken; this.accountId = result.accountId; this.device = result.device; this.refreshAt = Date.now() + 12 * 60_000;
-    if (isTauriRuntime()) {
+    if (vault) {
+      this.secureStorage = vault.write(this.credentialKey, JSON.stringify({ refreshToken: this.refreshToken }));
+    } else if (isTauriRuntime()) {
       try { await invoke("sync_credential", { scope: this.credentialKey, action: "write", value: JSON.stringify(result) }); this.secureStorage = true; }
       catch { this.secureStorage = false; }
     }
   }
   async login(username: string, password: string, deviceName: string) { this.username = username; await this.accept(await this.raw<Credentials>("/v1/auth/login", "POST", { username, password, deviceName })); return this.device; }
   async resume(username: string) {
-    if (!isTauriRuntime()) return false;
+    if (!vault && !isTauriRuntime()) return false;
     this.username = username;
-    const value = await invoke<string | null>("sync_credential", { scope: this.credentialKey, action: "read" });
+    const value = vault ? vault.read(this.credentialKey)
+      : await invoke<string | null>("sync_credential", { scope: this.credentialKey, action: "read" });
     if (!value) return false;
     const credentials = JSON.parse(value) as Credentials;
     this.refreshToken = credentials.refreshToken;
@@ -72,6 +76,7 @@ export class SyncClient {
   }
   async logout() {
     let failure: unknown;
+    if (vault && !vault.remove(this.credentialKey)) failure = new Error("Credential removal failed");
     try { if (this.token) await this.request("/v1/auth/logout", "POST"); } catch (e) { failure = e; }
     try { if (isTauriRuntime()) await invoke("sync_credential", { scope: this.credentialKey, action: "delete" }); } catch { failure ??= new Error("Could not remove system credential"); }
     this.token = ""; this.refreshToken = ""; this.lease = undefined;
@@ -79,10 +84,20 @@ export class SyncClient {
   }
   async plans() { return (await this.request<{ plans: ServerPlan[] }>("/v1/plans")).plans; }
   plan(id: string) { return this.request<ServerPlan>(`/v1/plans/${encodeURIComponent(id)}`); }
-  snapshot() { return this.request<Snapshot>("/v1/snapshot"); }
+  snapshot(after?: number) {
+    return this.request<Snapshot>(after === undefined ? "/v1/snapshot" : `/v1/snapshot?after=${after}`);
+  }
   changes(after: number) { return this.request<{ reset: boolean; cursor: number; hasMore: boolean; changes: unknown[] }>(`/v1/changes?after=${after}`); }
   async acquire(takeover = false) { this.lease = await this.request<Lease>("/v1/lease/acquire", "POST", { requestId: crypto.randomUUID(), deviceId: this.device.id, leaseEpoch: this.lease?.epoch ?? 0, takeover }); return this.lease; }
-  async renew() { if (!this.lease) throw new Error("LEASE_EXPIRED"); this.lease = await this.request<Lease>("/v1/lease/renew", "POST", { requestId: crypto.randomUUID(), deviceId: this.device.id, leaseEpoch: this.lease.epoch }); return this.lease; }
+  async renew() {
+    if (!this.lease) throw new Error("LEASE_EXPIRED");
+    const leaseEpoch = this.lease.epoch;
+    const renewed = await this.request<Lease>("/v1/lease/renew", "POST", {
+      requestId: crypto.randomUUID(), deviceId: this.device.id, leaseEpoch,
+    });
+    if (this.lease?.epoch === leaseEpoch) this.lease = renewed;
+    return renewed;
+  }
   async release() { if (!this.lease) return undefined; const result = await this.request<Lease>("/v1/lease/release", "POST", { requestId: crypto.randomUUID(), deviceId: this.device.id, leaseEpoch: this.lease.epoch }); this.lease = undefined; return result; }
   makeCommit(plan: PlanDocument, version = plan.syncVersion ?? 0): CommitRequest { if (!this.lease) throw new Error("LEASE_EXPIRED"); return { plan: sharedPlan(plan), baseVersion: version, leaseEpoch: this.lease.epoch, deviceId: this.device.id, requestId: crypto.randomUUID() }; }
   sendCommit(body: CommitRequest) { return this.request<ServerPlan>(`/v1/plans/${encodeURIComponent(body.plan.id)}/commit`, "POST", body); }
@@ -95,6 +110,15 @@ export class SyncClient {
   revoke(id: string) { return this.request(`/v1/devices/${encodeURIComponent(id)}`, "DELETE"); }
   history(id: string) { return this.request<Array<{ id: string; version: number; savedAt: string }>>(`/v1/plans/${encodeURIComponent(id)}/history`); }
   historyBody(id: string, versionId: string) { return this.request<ServerPlan>(`/v1/plans/${encodeURIComponent(id)}/history/${encodeURIComponent(versionId)}`); }
+  restoreHistory(id: string, versionId: string, baseVersion: number) {
+    if (!this.lease) throw new Error("LEASE_EXPIRED");
+    return this.retryWrite<ServerPlan>(`/v1/plans/${encodeURIComponent(id)}/history/${encodeURIComponent(versionId)}/restore`, {
+      baseVersion, requestId: crypto.randomUUID(), deviceId: this.device.id, leaseEpoch: this.lease.epoch,
+    });
+  }
+  resolveWithLocal(plan: PlanDocument, baseVersion: number) {
+    return this.retryWrite<ServerPlan>(`/v1/plans/${encodeURIComponent(plan.id)}/commit`, this.makeCommit(plan, baseVersion));
+  }
   async openEvents(after: number, onEvent: (event: any) => void): Promise<() => void> {
     await this.request("/v1/lease"); // Refresh first; WebSocket is re-authenticated on every reconnect.
     if (isTauriRuntime()) { const id = crypto.randomUUID(); const channel = new Channel(); channel.onmessage = onEvent; await invoke("sync_events", { id, base: this.baseUrl, token: this.token, after, channel }); return () => { void invoke("sync_events_close", { id }); }; }

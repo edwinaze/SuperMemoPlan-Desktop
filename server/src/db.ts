@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { beginExecution, executionView, terminateExecution } from "../../src/domain/execution.js";
-import { commitSchema, endDaySchema, executionSchema, terminateSchema, leaseRequestSchema, type ServerPlan, type SyncedPlan, type ExecutionSession, type WriterLease } from "../../src/domain/syncModel.js";
+import { commitSchema, endDaySchema, executionSchema, terminateSchema, leaseRequestSchema, sharedPlan, writeSchema, type ServerPlan, type SyncedPlan, type ExecutionSession, type WriterLease } from "../../src/domain/syncModel.js";
 import type { z } from "zod";
 
 export type Actor = { sub: string; deviceId: string };
@@ -66,7 +66,16 @@ export class Store {
     if (!row || !this.device(row.userId, row.deviceId)) throw new Error("UNAUTHORIZED");
     this.db.prepare("UPDATE refresh_tokens SET revoked=1 WHERE hash=?").run(Store.hash(token)); this.refreshToken(row.userId, row.deviceId, next); return row; }); }
   plan(userId: string, id: string): ServerPlan | undefined { const row = this.db.prepare("SELECT body,version,updated_at FROM plans WHERE user_id=? AND id=?").get(userId, id); return row ? { ...JSON.parse(String(row.body)), version: Number(row.version), updatedAt: String(row.updated_at) } : undefined; }
-  plans(userId: string): ServerPlan[] { return this.db.prepare("SELECT id FROM plans WHERE user_id=? ORDER BY updated_at DESC").all(userId).map(row => this.plan(userId, String(row.id))!); }
+  plans(userId: string, after?: number): ServerPlan[] {
+    const rows = after === undefined
+      ? this.db.prepare("SELECT body,version,updated_at FROM plans WHERE user_id=? ORDER BY updated_at DESC").all(userId)
+      : this.db.prepare(`
+          SELECT body,version,updated_at FROM plans WHERE user_id=? AND id IN (
+            SELECT plan_id FROM changes WHERE user_id=? AND cursor>? AND kind='plan.updated'
+          ) ORDER BY updated_at DESC
+        `).all(userId, userId, after);
+    return rows.map(row => ({ ...JSON.parse(String(row.body)), version: Number(row.version), updatedAt: String(row.updated_at) }));
+  }
   history(userId: string, id: string) { return this.db.prepare("SELECT h.id,h.version,h.saved_at AS savedAt FROM history h JOIN plans p ON p.id=h.plan_id WHERE p.user_id=? AND p.id=? ORDER BY h.version DESC LIMIT 30").all(userId, id); }
   historyBody(userId: string, id: string, version: string) { const row = this.db.prepare("SELECT h.body,h.version,h.saved_at FROM history h JOIN plans p ON p.id=h.plan_id WHERE p.user_id=? AND p.id=? AND h.id=?").get(userId, id, version); return row ? { ...JSON.parse(String(row.body)), version: Number(row.version), updatedAt: String(row.saved_at) } : undefined; }
   lease(userId: string): WriterLease | null { return this.db.prepare("SELECT l.device_id AS deviceId,l.epoch,l.expires_at AS expiresAt,d.name AS deviceName FROM lease l LEFT JOIN devices d ON d.id=l.device_id WHERE l.user_id=?").get(userId) as WriterLease | undefined ?? null; }
@@ -103,6 +112,15 @@ export class Store {
     this.change(userId, "plan.updated", plan.id); return { ...plan, version, updatedAt: now };
   }
   commit(actor: Actor, input: z.infer<typeof commitSchema>) { return this.write(actor, "plan.commit", input, () => { this.assertLease(actor, input.leaseEpoch); return this.savePlan(actor.sub, input.plan, input.baseVersion); }); }
+  restoreHistory(actor: Actor, planId: string, versionId: string, input: z.infer<typeof writeSchema>) {
+    const request = { ...input, planId, versionId };
+    return this.write(actor, "plan.restore", request, () => {
+      this.assertLease(actor, input.leaseEpoch);
+      const historical = this.historyBody(actor.sub, planId, versionId);
+      if (!historical) throw new Error("NOT_FOUND");
+      return this.savePlan(actor.sub, sharedPlan(historical), input.baseVersion);
+    });
+  }
   private rawSession(userId: string): ExecutionSession | null { const row = this.db.prepare("SELECT body FROM execution WHERE user_id=?").get(userId); return row ? JSON.parse(String(row.body)) : null; }
   execution(userId: string) { const session = this.rawSession(userId); return executionView(session ? this.plan(userId, session.planId) : undefined, session, this.clock()); }
   private saveSession(userId: string, session: ExecutionSession) { this.db.prepare("INSERT INTO execution VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET body=excluded.body").run(userId, JSON.stringify(session)); this.change(userId, "execution.updated", session.planId); }
@@ -145,10 +163,27 @@ export class Store {
     return { plan: saved, execution: this.execution(actor.sub) };
   }); }
   cursor(userId: string) { return Number(this.db.prepare("SELECT COALESCE(MAX(cursor),0) AS cursor FROM changes WHERE user_id=?").get(userId)!.cursor); }
-  changes(userId: string, after: number) { const oldest = Number(this.db.prepare("SELECT COALESCE(MIN(cursor),0) AS cursor FROM changes WHERE user_id=?").get(userId)!.cursor); const latest = this.cursor(userId);
-    const reset = after > latest || (after > 0 && after < oldest - 1); const changes = reset ? [] : this.db.prepare("SELECT cursor,plan_id AS planId,kind FROM changes WHERE user_id=? AND cursor>? ORDER BY cursor LIMIT 1000").all(userId, after);
+  private needsSnapshot(userId: string, after: number, latest: number) {
+    const oldest = Number(this.db.prepare("SELECT COALESCE(MIN(cursor),0) AS cursor FROM changes WHERE user_id=?").get(userId)!.cursor);
+    return after > latest || after < oldest - 1;
+  }
+  changes(userId: string, after: number) {
+    const latest = this.cursor(userId);
+    const reset = this.needsSnapshot(userId, after, latest);
+    const changes = reset ? [] : this.db.prepare("SELECT cursor,plan_id AS planId,kind FROM changes WHERE user_id=? AND cursor>? ORDER BY cursor LIMIT 1000").all(userId, after);
     return { changes, reset, cursor: changes.length ? Number(changes.at(-1)!.cursor) : latest, hasMore: changes.length > 0 && Number(changes.at(-1)!.cursor) < latest };
   }
-  snapshot(userId: string) { return this.tx(() => ({ plans: this.plans(userId), lease: this.lease(userId), execution: this.execution(userId), cursor: this.cursor(userId) })); }
+  snapshot(userId: string, after?: number) {
+    return this.tx(() => {
+      const cursor = this.cursor(userId);
+      const full = after === undefined || this.needsSnapshot(userId, after, cursor);
+      return {
+        plans: this.plans(userId, full ? undefined : after),
+        lease: this.lease(userId),
+        execution: this.execution(userId),
+        cursor,
+      };
+    });
+  }
   static hash(value: string) { return createHash("sha256").update(value).digest("hex"); }
 }

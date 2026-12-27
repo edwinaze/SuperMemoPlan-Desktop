@@ -1,13 +1,13 @@
 {
   "name": "supermemo-plan-desktop",
   "private": true,
-  "version": "0.1.7",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "tauri": "tauri",
-    "build:mac": "tauri build --config src-tauri/tauri.macos.conf.json",
+    "build:mac": "tauri build --bundles app,dmg",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",

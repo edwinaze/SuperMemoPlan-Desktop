@@ -20,7 +20,7 @@ export const defaultAlarmSettings: AlarmSettings = {
 };
 export const dateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 
-function atLocalTime(day: string, seconds: number): number {
+export function atLocalTime(day: string, seconds: number): number {
   const [year, month, date] = day.split("-").map(Number);
   const whole = Math.floor(seconds);
   return new Date(year, month - 1, date, 0, 0, whole, Math.round((seconds - whole) * 1000)).getTime();
