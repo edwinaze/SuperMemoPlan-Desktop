@@ -309,6 +309,18 @@ it("confirms an edit before remote Begin and saves the review against the result
 });
 
 describe("protected editing and alarms", () => {
+  it("lets Tauri handle dragging and double-clicks across the title, excluding window controls", () => {
+    render(<App />);
+    const title = screen.getByText(/^Schedule plan/);
+    expect(title.closest("header")).toHaveAttribute("data-tauri-drag-region","deep");
+    const maximize = screen.getByTitle("Maximize");
+    expect(maximize.closest("[data-tauri-drag-region]")).toHaveAttribute("data-tauri-drag-region","false");
+    fireEvent.doubleClick(title);
+    expect(native.toggleMaximize).not.toHaveBeenCalled();
+    fireEvent.click(maximize);
+    expect(native.toggleMaximize).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps undo and redo separate across plans and groups one field edit", () => {
     const first = fixture();
     const second = { ...fixture(), id: "day-b", name: "Day B", sourcePath: "D:/plans/b.txt" };

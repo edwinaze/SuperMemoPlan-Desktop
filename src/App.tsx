@@ -1261,15 +1261,11 @@ export default function App() {
         sync={() => setModal("sync")} status={syncStatus} pending={pendingSyncCount}
         conflictCount={syncConflicts.length} conflicts={() => setModal("sync-conflicts")} message={message}
       /> : <>
-      <header
-        className="window-titlebar"
-        data-tauri-drag-region
-        onDoubleClick={() => { if (isTauriRuntime()) void getCurrentWindow().toggleMaximize(); }}
-      >
+      <header className="window-titlebar" data-tauri-drag-region="deep">
         <span className="app-mark">S</span>
         <span>Schedule plan{dirtyPlans.some((plan) => plan.id === activeId) ? " *" : ""}</span>
         {isTauriRuntime() ? (
-          <div className="window-controls">
+          <div className="window-controls" data-tauri-drag-region="false">
             <button type="button" title="Minimize" onClick={() => void getCurrentWindow().minimize()}><Minus aria-hidden="true" /></button>
             <button type="button" title="Maximize" onClick={() => void getCurrentWindow().toggleMaximize()}><Square aria-hidden="true" /></button>
             <button type="button" className="close-window" title="Close" onClick={requestClose}><X aria-hidden="true" /></button>
